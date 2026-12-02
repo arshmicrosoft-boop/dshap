@@ -1,0 +1,25 @@
+# engine state (job store, cache, run artifacts)
+.dshap/
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# data artifacts (regenerate from benchmarks)
+*.parquet
+*.npy
+*.npz
+!tests/data/**

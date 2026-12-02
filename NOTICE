@@ -1,0 +1,48 @@
+data-shapley (dshap-engine)
+===========================
+
+This project is an independent reimplementation of published algorithms. No
+source code from the reference repositories was copied. The algorithms and the
+definitions of the value functions are taken from the papers below; please cite
+them if you use this software for research.
+
+1. Data Shapley
+   Amirata Ghorbani and James Zou.
+   "Data Shapley: Equitable Valuation of Data for Machine Learning."
+   Proceedings of the 36th International Conference on Machine Learning (ICML),
+   PMLR 97:2242-2251, 2019.
+   arXiv:1904.02868  https://arxiv.org/abs/1904.02868
+   Official PDF: https://proceedings.mlr.press/v97/ghorbani19c/ghorbani19c.pdf
+
+   Used for: the Shapley value definition over data subsets, the
+   Truncated Monte Carlo (TMC-Shapley) estimator with performance-based
+   truncation (Algorithm 1), and Gradient Shapley (Algorithm 2).
+
+2. KNN-Shapley
+   Ruoxi Jia, David Dao, Boxin Wang, Frances Ann Hubis, Nick Hynes,
+   Nezihe Merve Gurel, Bo Li, Ce Zhang, Dawn Song, Costas Spanos.
+   "Efficient Task-Specific Data Valuation for Nearest Neighbor Algorithms."
+   Proceedings of the VLDB Endowment 12(11), 2019.
+   arXiv:1908.08619  https://arxiv.org/abs/1908.08619
+
+   Used for: the exact O(N log N) K-NN Shapley recurrence (Theorem 1, Section
+   3.1) and the utility definition nu(S) = (1/K) * sum_{k<=min(K,|S|)} 1[...].
+
+3. RFC 6962 (Certificate Transparency)
+   Ben Laurie, Adam Langley, Emilia Kasper. IETF, 2013.
+   https://www.rfc-editor.org/rfc/rfc6962
+
+   Used for: the Merkle tree construction that commits the payout manifest.
+
+Prior art (design reference only -- no code copied)
+===================================================
+
+- amiratag/DataShapley (MIT)          https://github.com/amiratag/DataShapley
+- opendataval/opendataval (MIT)       https://github.com/opendataval/opendataval
+- aai-institute/pyDVL (LGPL-3.0)      https://github.com/aai-institute/pyDVL
+
+These projects were studied as black boxes for architecture and for benchmark
+comparison. In particular, no code is derived from pyDVL, whose LGPL-3.0 licence
+would otherwise apply to this distribution. See docs/PRIOR_ART.md.
+
+Trademarks and dataset licences belong to their respective owners.

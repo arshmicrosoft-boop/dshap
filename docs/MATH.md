@@ -1,0 +1,148 @@
+# Mathematics
+
+This document is the specification of record. If code and this document
+disagree, one of them is a bug — and the tests decide which.
+
+## 1. The game
+
+A dataset is a set of players `D = {0, ..., n-1}`. A value function
+`nu : 2^D -> R` maps a coalition to the validation score of a model trained on
+it. `nu(())` is the empty-coalition value and **must be returned by the value
+function**, never assumed to be zero.
+
+## 2. Shapley value
+
+```
+phi_i = (1/n) * sum_{S subseteq D \ {i}} (nu(S + i) - nu(S)) / C(n-1, |S|)
+```
+
+Equivalently, with coalition weights `w(s) = s!(n-1-s)!/n! = 1/(n C(n-1, s))`:
+
+```
+phi_i = sum_{S subseteq D \ {i}} w(|S|) * (nu(S + i) - nu(S))
+```
+
+And equivalently again, as an average over uniformly random orderings:
+
+```
+phi_i = E_pi[ nu(prefix_pi(i)) - nu(prefix_pi(i) - {i}) ]
+```
+
+`exact.py` implements the second form; `tests/test_axioms.py` checks it against
+the third. Two formulas, one answer, or the test fails.
+
+### Axioms
+
+| Axiom | Statement | Where tested |
+|---|---|---|
+| Efficiency | `sum_i phi_i = nu(D) - nu(())` | `test_efficiency_holds` |
+| Symmetry | interchangeable players get equal values | `test_symmetric_players_get_equal_values` |
+| Null player | a player that never changes `nu` gets 0 | `test_null_player_gets_zero` |
+| Additivity | `phi(nu1 + nu2) = phi(nu1) + phi(nu2)` | `test_additivity_of_the_exact_estimator` |
+
+## 3. Truncated Monte Carlo (TMC-Shapley)
+
+Algorithm 1 of Ghorbani & Zou (2019). Sample a permutation, walk it, and record
+`nu(S_k) - nu(S_{k-1})` as the marginal contribution of the point added at step
+`k`. Average over permutations.
+
+**Truncation.** Stop the walk once `nu(S_k) >= nu(D) - eps` and credit the
+remaining points zero. This is what makes the method affordable and it is the
+only source of bias in the estimator: the tail's true (usually small, sometimes
+negative) contributions are replaced by zeros, so values are biased downward.
+Truncation is therefore opt-in, and every result reports `truncation_rate`,
+`mean_prefix_fraction` and the efficiency residual.
+
+**Why the residual is ~0 even though the estimate is random.** For a single
+permutation, the marginals telescope: they sum exactly to `nu(D) - nu(())`. The
+mean over permutations therefore satisfies efficiency exactly, up to
+floating-point error, whenever nothing is truncated. Randomness affects the
+*variance* of individual values, not their sum. This is a useful invariant to
+test and it is (`test_untruncated_efficiency_residual_is_zero`).
+
+**Standard error.** From the per-permutation marginals, via Welford's online
+algorithm: `se_i = sqrt(M2_i / ((T-1) T))`. No permutation matrix is stored, so
+memory is `O(n)` rather than `O(T n)`.
+
+## 4. Gradient Shapley
+
+Algorithm 2 of Ghorbani & Zou (2019). Replace "train on the subset" with a
+single gradient step per added point:
+
+```
+theta_0 ~ random
+theta_j = theta_{j-1} - alpha * grad L(pi[j]; theta_{j-1})
+phi_{pi[j]} += V(theta_j) - V(theta_{j-1})
+```
+
+Two biases, both worth stating plainly:
+
+1. one gradient step is not a retrain;
+2. the baseline is `V(theta_0)` for a *freshly randomised* `theta_0`, so the
+   estimate is not anchored at `nu(())` and the efficiency axiom does not hold
+   with respect to the empty coalition. `gshap.py` reports
+   `mean_initial_score`, `mean_final_score` and the residual as diagnostics.
+
+G-Shapley is a cheap column in a benchmark. It is not a substitute for TMC.
+
+## 5. KNN-Shapley (Jia et al. 2019, Theorem 1, Section 3.1) — Phase 2
+
+For a single query `x_test` with label `y_test`, the utility is
+
+```
+nu(S) = (1/K) * sum_{k=1}^{min(K, |S|)} 1[ y_{alpha_k(S)} = y_test ]
+```
+
+Note the denominator is **`K`, not `min(K, |S|)`**. Every subset is scored on the
+same scale, which is what lets the marginal differences telescope into a closed
+recurrence.
+
+With training points ordered by distance to the query, `alpha_1` nearest:
+
+```
+s_{alpha_N} = 1[y_{alpha_N} = y_test] / N
+s_{alpha_i} = s_{alpha_{i+1}}
+            + (1[y_{alpha_i} = y_test] - 1[y_{alpha_{i+1}} = y_test]) / K * min(K, i)/i
+```
+
+No binomial coefficients appear, so overflow at `N = 10^6` is structurally
+impossible. The cost is one sort per query: `O(N log N)`.
+
+### Verified validity range
+
+The recurrence was checked against brute-force enumeration over `N in [2, 6]`,
+`K in [1, N+1]`, 200 random label vectors per cell:
+
+| Regime | Max absolute error vs brute force |
+|---|---|
+| `N > K` | `0.0` |
+| `N = K` | `0.0` |
+| `N < K` | **invalid** (0.167) |
+
+When `N < K` no point is ever pushed out of the neighbourhood, `nu` becomes
+additive, and the exact value is the closed form
+
+```
+phi_i = 1[y_i = y_test] / K
+```
+
+Using the recurrence there violates efficiency (`N=2, K=3` gives `sum(phi) =
+0.667` against `nu(D) = 0.333`). The implementation branches on `N < K` and a
+test pins both branches.
+
+### Declared variants
+
+Implemented: unweighted KNN classification, uniform vote, utility normalised by
+`1/K`, multi-query value = mean over queries (Shapley additivity).
+
+Not implemented: distance-weighted KNN, KNN regression, thresholded utility /
+piecewise utility differences. These are documented extension points, not stubs.
+
+## 6. Complexity summary
+
+| Estimator | Cost | Memory |
+|---|---|---|
+| Exact | `O(n 2^n)` | `O(2^n)` |
+| TMC | `O(T n) * cost(nu)` | `O(n)` |
+| G-Shapley | `O(T n) * cost(step + score)` | `O(n)` |
+| KNN exact (Phase 2) | `O(M N log N)` | `O(N B)` query batch `B` |
