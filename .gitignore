@@ -12,6 +12,8 @@ venv/
 
 # tooling
 .pytest_cache/
+.pytest-of-*/
+pytest-of-*/
 .mypy_cache/
 .ruff_cache/
 .coverage

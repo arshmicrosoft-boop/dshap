@@ -1,0 +1,897 @@
+"""One execution path for every transport.
+
+The CLI, the HTTP API and library users all end up in :func:`execute`. The only
+things a transport may do are validate input, enforce access rules, and serialise
+the result. A second estimation loop would silently fall outside the determinism
+and correctness tests.
+
+Jobs are content-addressed by :meth:`JobSpec.config_hash`: it folds in the data
+and label file bytes, so submitting the same request twice returns the same job,
+while editing a file creates a new one.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import sqlite3
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Literal, cast
+
+import numpy as np
+
+from dshap import __version__
+from dshap.cache import SqliteValueCache
+from dshap.exact import exact_shapley
+from dshap.ingest import (
+    EmbeddingData,
+    EmbeddingError,
+    IngestError,
+    TabularData,
+    file_sha256,
+    read_csv,
+    read_embeddings,
+    train_validation_split,
+)
+from dshap.ingest.embeddings import train_validation_split_embeddings
+from dshap.knn import knn_shapley
+from dshap.manifest import (
+    ManifestError,
+    PayoutPolicy,
+    build_manifest,
+    canonical_dumps,
+    load_manifest,
+    write_manifest,
+)
+from dshap.models import AVAILABLE_MODELS, ModelError, ModelSpec, TabularTask
+from dshap.permutation import Truncation, TruncationKind
+from dshap.results import ValuesTable, read_values, write_text_atomic, write_values
+from dshap.tmc import tmc_shapley
+
+Estimator = Literal["knn", "tmc", "exact"]
+JobStatus = Literal["queued", "running", "completed", "failed"]
+ESTIMATORS: tuple[Estimator, ...] = ("knn", "tmc", "exact")
+STATUSES: tuple[JobStatus, ...] = ("queued", "running", "completed", "failed")
+TRUNCATIONS = ("none", "performance", "marginal")
+
+DEFAULT_MAX_ROWS = 1_000_000
+_FALLBACK_MEMORY = 4 * 1024**3
+
+
+class JobError(ValueError):
+    """Raised when a job spec is invalid or cannot be executed."""
+
+
+class AdmissionError(RuntimeError):
+    """Raised when a job is projected to exceed the memory or row budget."""
+
+
+class JobConflictError(RuntimeError):
+    """Raised when a job with the same id is already running."""
+
+
+def default_home() -> Path:
+    """Return ``$DSHAP_HOME`` or ``./.dshap``."""
+    override = os.environ.get("DSHAP_HOME")
+    return Path(override) if override else Path.cwd() / ".dshap"
+
+
+def physical_memory_bytes() -> int | None:
+    """Best-effort physical RAM lookup without a psutil dependency."""
+    if os.name == "nt":
+
+        class _MemoryStatus(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        status = _MemoryStatus()
+        status.dwLength = ctypes.sizeof(_MemoryStatus)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.ullTotalPhys)
+        return None
+    sysconf = getattr(os, "sysconf", None)
+    if sysconf is None:
+        return None
+    try:
+        page_size = int(sysconf("SC_PAGE_SIZE"))
+        pages = int(sysconf("SC_PHYS_PAGES"))
+    except (TypeError, ValueError):
+        return None
+    return page_size * pages
+
+
+def default_max_memory_bytes() -> int:
+    """Return ``DSHAP_MAX_MEMORY`` or 60% of physical RAM."""
+    override = os.environ.get("DSHAP_MAX_MEMORY")
+    if override:
+        try:
+            value = int(override)
+        except ValueError as exc:
+            raise JobError(
+                f"DSHAP_MAX_MEMORY must be an integer byte count, got {override!r}"
+            ) from exc
+        if value < 1:
+            raise JobError(f"DSHAP_MAX_MEMORY must be positive, got {value}")
+        return value
+    physical = physical_memory_bytes()
+    return int(0.6 * physical) if physical else _FALLBACK_MEMORY
+
+
+def default_max_rows() -> int:
+    """Return ``DSHAP_MAX_ROWS`` or one million."""
+    override = os.environ.get("DSHAP_MAX_ROWS")
+    if override:
+        try:
+            value = int(override)
+        except ValueError as exc:
+            raise JobError(f"DSHAP_MAX_ROWS must be an integer, got {override!r}") from exc
+        if value < 1:
+            raise JobError(f"DSHAP_MAX_ROWS must be positive, got {value}")
+        return value
+    return DEFAULT_MAX_ROWS
+
+
+@dataclass(frozen=True, slots=True)
+class JobSpec:
+    """A fully explicit valuation request."""
+
+    estimator: Estimator
+    data: str
+    labels: str | None = None
+    label_column: str | None = None
+    feature_columns: tuple[str, ...] | None = None
+    model: str = "ridge"
+    ridge_alpha: float = 1.0
+    k: int = 10
+    validation_fraction: float = 0.2
+    max_queries: int | None = None
+    query_batch_size: int | None = None
+    n_permutations: int = 2000
+    truncation: str = "none"
+    eps: float = 1e-3
+    seed: int = 0
+    workers: int = 1
+    checkpoint: bool = True
+    policy: PayoutPolicy = "shift"
+
+    def __post_init__(self) -> None:
+        if self.estimator not in ESTIMATORS:
+            raise JobError(f"unknown estimator {self.estimator!r}; choose from {ESTIMATORS}")
+        if not self.data:
+            raise JobError("data path is required")
+        if self.estimator == "knn":
+            if not self.labels:
+                raise JobError("knn jobs require --labels")
+        else:
+            if not self.label_column:
+                raise JobError(f"{self.estimator} jobs require --label-column")
+        if self.model not in AVAILABLE_MODELS:
+            raise JobError(f"unknown model {self.model!r}; choose from {AVAILABLE_MODELS}")
+        if not np.isfinite(self.ridge_alpha) or self.ridge_alpha <= 0.0:
+            raise JobError(f"ridge_alpha must be positive, got {self.ridge_alpha}")
+        if self.k < 1:
+            raise JobError(f"k must be >= 1, got {self.k}")
+        if not 0.0 < self.validation_fraction < 1.0:
+            raise JobError(f"validation_fraction must be in (0, 1), got {self.validation_fraction}")
+        if self.max_queries is not None and self.max_queries < 1:
+            raise JobError(f"max_queries must be positive, got {self.max_queries}")
+        if self.query_batch_size is not None and self.query_batch_size < 1:
+            raise JobError(f"query_batch_size must be positive, got {self.query_batch_size}")
+        if self.n_permutations < 1:
+            raise JobError(f"n_permutations must be positive, got {self.n_permutations}")
+        if self.truncation not in TRUNCATIONS:
+            raise JobError(f"unknown truncation {self.truncation!r}; choose from {TRUNCATIONS}")
+        if not np.isfinite(self.eps) or self.eps <= 0.0:
+            raise JobError(f"eps must be positive, got {self.eps}")
+        if self.seed < 0:
+            raise JobError(f"seed must be non-negative, got {self.seed}")
+        if self.workers < 1:
+            raise JobError(f"workers must be >= 1, got {self.workers}")
+        if self.policy not in ("shift", "clamp"):
+            raise JobError(f"unknown payout policy {self.policy!r}")
+
+    def to_dict(self) -> dict[str, object]:
+        """Return the public JSON form."""
+        return {
+            "estimator": self.estimator,
+            "data": self.data,
+            "labels": self.labels,
+            "label_column": self.label_column,
+            "feature_columns": list(self.feature_columns) if self.feature_columns else None,
+            "model": self.model,
+            "ridge_alpha": self.ridge_alpha,
+            "k": self.k,
+            "validation_fraction": self.validation_fraction,
+            "max_queries": self.max_queries,
+            "query_batch_size": self.query_batch_size,
+            "n_permutations": self.n_permutations,
+            "truncation": self.truncation,
+            "eps": self.eps,
+            "seed": self.seed,
+            "workers": self.workers,
+            "checkpoint": self.checkpoint,
+            "policy": self.policy,
+        }
+
+    @classmethod
+    def from_dict(cls, payload: Mapping[str, object]) -> JobSpec:
+        """Parse and whitelist a request body."""
+        allowed = set(cls.__dataclass_fields__)
+        unknown = sorted(set(payload) - allowed)
+        if unknown:
+            raise JobError(f"unknown job fields: {unknown}")
+
+        def text(name: str, default: str | None = None) -> str | None:
+            value = payload.get(name, default)
+            if value is None:
+                return None
+            if not isinstance(value, str):
+                raise JobError(f"{name} must be a string")
+            return value
+
+        def integer(name: str, default: int) -> int:
+            value = payload.get(name, default)
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise JobError(f"{name} must be an integer")
+            return value
+
+        def optional_integer(name: str, default: int | None = None) -> int | None:
+            value = payload.get(name, default)
+            if value is None:
+                return None
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise JobError(f"{name} must be an integer or null")
+            return value
+
+        def number(name: str, default: float) -> float:
+            value = payload.get(name, default)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise JobError(f"{name} must be a number")
+            return float(value)
+
+        def boolean(name: str, default: bool) -> bool:
+            value = payload.get(name, default)
+            if not isinstance(value, bool):
+                raise JobError(f"{name} must be a boolean")
+            return value
+
+        raw_features = payload.get("feature_columns")
+        if raw_features is None:
+            feature_columns: tuple[str, ...] | None = None
+        elif isinstance(raw_features, list) and all(isinstance(item, str) for item in raw_features):
+            feature_columns = tuple(cast(list[str], raw_features))
+        else:
+            raise JobError("feature_columns must be a list of strings or null")
+
+        estimator = text("estimator")
+        if estimator is None:
+            raise JobError("estimator is required")
+        return cls(
+            estimator=cast(Estimator, estimator),
+            data=text("data") or "",
+            labels=text("labels"),
+            label_column=text("label_column"),
+            feature_columns=feature_columns,
+            model=text("model", "ridge") or "ridge",
+            ridge_alpha=number("ridge_alpha", 1.0),
+            k=integer("k", 10),
+            validation_fraction=number("validation_fraction", 0.2),
+            max_queries=optional_integer("max_queries"),
+            query_batch_size=optional_integer("query_batch_size"),
+            n_permutations=integer("n_permutations", 2000),
+            truncation=text("truncation", "none") or "none",
+            eps=number("eps", 1e-3),
+            seed=integer("seed", 0),
+            workers=integer("workers", 1),
+            checkpoint=boolean("checkpoint", True),
+            policy=cast(PayoutPolicy, text("policy", "shift") or "shift"),
+        )
+
+    def _identity_payload(self) -> dict[str, object]:
+        payload = self.to_dict()
+        data_path = Path(self.data).resolve()
+        payload["data"] = str(data_path)
+        payload["data_sha256"] = file_sha256(data_path)
+        if self.labels is not None:
+            labels_path = Path(self.labels).resolve()
+            payload["labels"] = str(labels_path)
+            payload["labels_sha256"] = file_sha256(labels_path)
+        return payload
+
+    def config_hash(self) -> str:
+        """Content-addressed identity of this exact request and its inputs."""
+        import hashlib
+
+        try:
+            payload = self._identity_payload()
+        except OSError as exc:
+            raise JobError(f"cannot read job inputs: {exc}") from exc
+        return hashlib.sha256(canonical_dumps(payload).encode("utf-8")).hexdigest()
+
+    def cache_namespace(self) -> str:
+        """Namespace for coalition values that survive parameter changes.
+
+        The number of permutations is deliberately excluded: coalition values do
+        not depend on how many orderings will eventually be sampled.
+        """
+        import hashlib
+
+        try:
+            payload = {
+                "estimator": self.estimator,
+                "data_sha256": file_sha256(Path(self.data).resolve()),
+                "labels_sha256": (
+                    file_sha256(Path(self.labels).resolve()) if self.labels is not None else None
+                ),
+                "label_column": self.label_column,
+                "feature_columns": list(self.feature_columns) if self.feature_columns else None,
+                "model": self.model,
+                "ridge_alpha": self.ridge_alpha,
+                "validation_fraction": self.validation_fraction,
+                "seed": self.seed,
+            }
+        except OSError as exc:
+            raise JobError(f"cannot read job inputs: {exc}") from exc
+        return hashlib.sha256(canonical_dumps(payload).encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class JobResult:
+    """A completed run and the artifacts it wrote."""
+
+    job_id: str
+    spec: JobSpec
+    table: ValuesTable
+    manifest: dict[str, object]
+    values_path: Path
+    manifest_path: Path
+    reused: bool = False
+
+    def summary(self) -> dict[str, object]:
+        """Return the compact form used by the API and job store."""
+        return {
+            "job_id": self.job_id,
+            "config_hash": self.spec.config_hash(),
+            "status": "completed",
+            "row_count": self.table.n,
+            "reused": self.reused,
+            "values_path": str(self.values_path),
+            "manifest_path": str(self.manifest_path),
+            "merkle_root": cast(dict[str, object], self.manifest["data"])["merkle_root"],
+            "self_sha256": self.manifest["self_sha256"],
+            "diagnostics": self.table.metadata.get("diagnostics", {}),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class JobRecord:
+    """A row in the job registry."""
+
+    job_id: str
+    config_hash: str
+    spec: dict[str, object]
+    status: JobStatus
+    created_at: float
+    started_at: float | None
+    finished_at: float | None
+    result: dict[str, object] | None
+    error: str | None
+
+
+class JobStore:
+    """SQLite-backed job registry with idempotent submission."""
+
+    def __init__(self, home: str | Path | None = None) -> None:
+        self._home = default_home() if home is None else Path(home)
+        self._home.mkdir(parents=True, exist_ok=True)
+        self._db = self._home / "jobs.db"
+        self._initialize()
+
+    @property
+    def home(self) -> Path:
+        """Job-store root."""
+        return self._home
+
+    def _connect(self) -> sqlite3.Connection:
+        connection = sqlite3.connect(str(self._db), timeout=10.0)
+        connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        return connection
+
+    def _initialize(self) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS jobs (
+                    job_id      TEXT PRIMARY KEY,
+                    config_hash TEXT NOT NULL UNIQUE,
+                    spec_json   TEXT NOT NULL,
+                    status      TEXT NOT NULL,
+                    created_at  REAL NOT NULL,
+                    started_at  REAL,
+                    finished_at REAL,
+                    result_json TEXT,
+                    error       TEXT
+                )
+                """
+            )
+
+    def submit(self, spec: JobSpec) -> JobRecord:
+        """Insert a job, or return the existing job for the same content hash."""
+        digest = spec.config_hash()
+        with self._connect() as connection:
+            existing = connection.execute(
+                "SELECT * FROM jobs WHERE config_hash = ?", (digest,)
+            ).fetchone()
+            if existing is not None:
+                return self._record(existing)
+            job_id = digest[:32]
+            connection.execute(
+                """
+                INSERT INTO jobs
+                    (job_id, config_hash, spec_json, status, created_at)
+                VALUES (?, ?, ?, 'queued', ?)
+                """,
+                (job_id, digest, canonical_dumps(spec.to_dict()), time.time()),
+            )
+            row = connection.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        if row is None:  # pragma: no cover - insert followed by select
+            raise JobConflictError(f"failed to create job {job_id}")
+        return self._record(row)
+
+    def _record(self, row: sqlite3.Row) -> JobRecord:
+        status = cast(JobStatus, row["status"])
+        if status not in STATUSES:  # pragma: no cover - only this module writes statuses
+            raise JobError(f"unknown persisted status {status!r}")
+        result = json.loads(row["result_json"]) if row["result_json"] else None
+        return JobRecord(
+            job_id=str(row["job_id"]),
+            config_hash=str(row["config_hash"]),
+            spec=cast(dict[str, object], json.loads(row["spec_json"])),
+            status=status,
+            created_at=float(row["created_at"]),
+            started_at=float(row["started_at"]) if row["started_at"] is not None else None,
+            finished_at=float(row["finished_at"]) if row["finished_at"] is not None else None,
+            result=cast(dict[str, object] | None, result),
+            error=str(row["error"]) if row["error"] is not None else None,
+        )
+
+    def get(self, job_id: str) -> JobRecord | None:
+        """Return one job, or ``None``."""
+        with self._connect() as connection:
+            row = connection.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+        return self._record(row) if row is not None else None
+
+    def list(self, *, limit: int = 50) -> list[JobRecord]:
+        """Return the most recently created jobs."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [self._record(row) for row in rows]
+
+    def mark_running(self, job_id: str) -> None:
+        """Claim a job for execution.
+
+        A ``running`` row can be reclaimed: that is what a crash leaves behind,
+        and refusing to resume it would make checkpoints useless. The API
+        serialises execution with a lock, so two live requests cannot race here.
+        """
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT status FROM jobs WHERE job_id = ?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise JobError(f"unknown job {job_id}")
+            status = str(row["status"])
+            if status == "completed":
+                raise JobConflictError(f"job {job_id} is already completed")
+            connection.execute(
+                "UPDATE jobs SET status = 'running', started_at = ?, error = NULL WHERE job_id = ?",
+                (time.time(), job_id),
+            )
+
+    def mark_succeeded(self, job_id: str, result: Mapping[str, object]) -> None:
+        """Persist a successful result summary."""
+        with self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE jobs
+                SET status = 'completed', finished_at = ?, result_json = ?, error = NULL
+                WHERE job_id = ?
+                """,
+                (time.time(), canonical_dumps(result), job_id),
+            )
+
+    def mark_failed(self, job_id: str, error: str) -> None:
+        """Persist a failure without losing the spec."""
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE jobs SET status = 'failed', finished_at = ?, error = ? WHERE job_id = ?",
+                (time.time(), error, job_id),
+            )
+
+
+def _check_path(path: str, name: str) -> Path:
+    resolved = Path(path).resolve()
+    if not resolved.exists():
+        raise JobError(f"{name} does not exist: {path}")
+    if not resolved.is_file():
+        raise JobError(f"{name} is not a regular file: {path}")
+    return resolved
+
+
+def _read_tabular(spec: JobSpec) -> tuple[TabularData, TabularData]:
+    source = _check_path(spec.data, "data")
+    data = read_csv(
+        source,
+        label_column=spec.label_column or "",
+        feature_columns=list(spec.feature_columns) if spec.feature_columns else None,
+    )
+    return train_validation_split(
+        data, validation_fraction=spec.validation_fraction, seed=spec.seed
+    )
+
+
+def _read_embeddings(spec: JobSpec) -> tuple[EmbeddingData, EmbeddingData]:
+    if spec.labels is None:
+        raise JobError("knn jobs require --labels")
+    data = read_embeddings(_check_path(spec.data, "data"), _check_path(spec.labels, "labels"))
+    return train_validation_split_embeddings(
+        data, validation_fraction=spec.validation_fraction, seed=spec.seed
+    )
+
+
+def _knn_batch_size(
+    n_train: int,
+    n_queries: int,
+    dim: int,
+    requested: int | None,
+    limit: int,
+) -> int:
+    base = (n_train + n_queries) * dim * 8
+    if requested is not None:
+        estimate = base + n_train * requested * 45
+        if estimate > limit:
+            raise AdmissionError(
+                f"knn job needs about {estimate} bytes; the budget is {limit} bytes"
+            )
+        return requested
+    per_query = max(1, n_train * 45)
+    available = max(0, limit - base)
+    batch = max(1, min(n_queries, available // per_query))
+    estimate = base + n_train * batch * 45
+    if estimate > limit:
+        raise AdmissionError(
+            f"knn data alone needs about {base} bytes; the budget is {limit} bytes"
+        )
+    return batch
+
+
+def _check_admission(
+    spec: JobSpec,
+    *,
+    n_rows: int,
+    dim: int,
+    n_train: int,
+    n_queries: int,
+    n_classes: int,
+    limit: int,
+    max_rows: int,
+) -> None:
+    if n_rows > max_rows:
+        raise AdmissionError(f"dataset has {n_rows} rows; the limit is {max_rows}")
+    if spec.estimator == "knn":
+        _knn_batch_size(n_train, n_queries, dim, spec.query_batch_size, limit)
+        return
+    # Tabular: both splits, a Gram matrix for ridge, and a fixed working margin.
+    estimate = 2 * n_rows * dim * 8 + dim * dim * 8 + n_classes * dim * 8 + 16 * 1024 * 1024
+    if estimate > limit:
+        raise AdmissionError(
+            f"tabular job needs about {estimate} bytes; the budget is {limit} bytes"
+        )
+
+
+def _engine_metadata() -> dict[str, object]:
+    return {
+        "name": "dshap-engine",
+        "version": __version__,
+        "git_sha": os.environ.get("DSHAP_GIT_SHA", "unknown"),
+    }
+
+
+def execute(
+    spec: JobSpec,
+    *,
+    home: str | Path | None = None,
+    max_memory_bytes: int | None = None,
+    max_rows: int | None = None,
+) -> JobResult:
+    """Run a job and write ``values.json`` and ``manifest.json`` under ``home``.
+
+    This is the only function that decides what a job means. Both transports call
+    it, so the correctness and determinism gates cover the whole product.
+
+    Raises:
+        JobError: On invalid or missing inputs.
+        AdmissionError: When the projected footprint exceeds the budget.
+        ManifestError: When Shapley values cannot be converted to a payout.
+    """
+    home_path = default_home() if home is None else Path(home)
+    memory_limit = default_max_memory_bytes() if max_memory_bytes is None else max_memory_bytes
+    row_limit = default_max_rows() if max_rows is None else max_rows
+    if memory_limit < 1:
+        raise JobError(f"max_memory_bytes must be positive, got {memory_limit}")
+    if row_limit < 1:
+        raise JobError(f"max_rows must be positive, got {row_limit}")
+
+    config_hash = spec.config_hash()
+    job_id = config_hash[:32]
+    run_dir = home_path / "runs" / job_id
+
+    if spec.estimator == "knn":
+        knn_train, knn_validation = _read_embeddings(spec)
+        if knn_train.n < 1 or knn_validation.n < 1:
+            raise JobError("knn jobs need at least one training and one validation row")
+        _check_admission(
+            spec,
+            n_rows=knn_train.n + knn_validation.n,
+            dim=knn_train.dim,
+            n_train=knn_train.n,
+            n_queries=knn_validation.n,
+            n_classes=len(knn_train.label_names),
+            limit=memory_limit,
+            max_rows=row_limit,
+        )
+        batch = _knn_batch_size(
+            knn_train.n, knn_validation.n, knn_train.dim, spec.query_batch_size, memory_limit
+        )
+        knn_result = knn_shapley(
+            knn_train.vectors,
+            knn_train.labels,
+            knn_validation.vectors,
+            knn_validation.labels,
+            k=spec.k,
+            query_batch_size=batch,
+            max_queries=spec.max_queries,
+            seed=spec.seed,
+        )
+        phi = np.asarray(knn_result.phi, dtype=np.float64)
+        stderr = np.zeros(knn_train.n, dtype=np.float64)
+        diagnostics: dict[str, object] = {
+            "branch": knn_result.branch,
+            "k": knn_result.k,
+            "n_queries": knn_result.n_queries,
+            "query_batch_size": knn_result.query_batch_size,
+            "estimated_peak_bytes": knn_result.estimated_peak_bytes,
+            "truncation_rate": 0.0,
+            "efficiency_residual": 0.0,
+        }
+        row_ids = knn_train.row_ids
+        row_hashes = knn_train.row_sha256
+        data_hashes = {
+            "file_sha256": file_sha256(Path(spec.data)),
+            "labels_sha256": file_sha256(Path(cast(str, spec.labels))),
+        }
+        run_model = "knn"
+    else:
+        source = _check_path(spec.data, "data")
+        full = read_csv(
+            source,
+            label_column=spec.label_column or "",
+            feature_columns=list(spec.feature_columns) if spec.feature_columns else None,
+        )
+        tabular_train, tabular_validation = train_validation_split(
+            full, validation_fraction=spec.validation_fraction, seed=spec.seed
+        )
+        if tabular_train.n < 2:
+            raise JobError("tabular jobs need at least two training rows")
+        _check_admission(
+            spec,
+            n_rows=full.n,
+            dim=full.dim,
+            n_train=tabular_train.n,
+            n_queries=tabular_validation.n,
+            n_classes=len(full.label_names),
+            limit=memory_limit,
+            max_rows=row_limit,
+        )
+        task = TabularTask(
+            features=tabular_train.features,
+            labels=tabular_train.labels,
+            validation_features=tabular_validation.features,
+            validation_labels=tabular_validation.labels,
+            model=ModelSpec.from_name(spec.model, alpha=spec.ridge_alpha),
+            n_classes=len(full.label_names),
+        )
+        if spec.estimator == "exact":
+            exact = exact_shapley(task, tabular_train.n)
+            phi = np.asarray(exact.phi, dtype=np.float64)
+            stderr = np.zeros(tabular_train.n, dtype=np.float64)
+            diagnostics = {
+                "n_subsets": exact.n_subsets,
+                "nu_empty": exact.nu_empty,
+                "nu_full": exact.nu_full,
+                "efficiency_residual": exact.efficiency_residual,
+                "truncation_rate": 0.0,
+            }
+        else:
+            cache = (
+                SqliteValueCache(home_path / "cache.sqlite", namespace=spec.cache_namespace())
+                if spec.workers == 1
+                else None
+            )
+            checkpoint = run_dir / "checkpoint.bin" if spec.checkpoint else None
+            try:
+                estimate = tmc_shapley(
+                    task,
+                    tabular_train.n,
+                    n_permutations=spec.n_permutations,
+                    seed=spec.seed,
+                    truncation=Truncation(kind=cast(TruncationKind, spec.truncation), eps=spec.eps),
+                    workers=spec.workers,
+                    cache=cache,
+                    checkpoint=checkpoint,
+                    keep_samples=False,
+                )
+            finally:
+                if cache is not None:
+                    cache.close()
+            phi = np.asarray(estimate.phi, dtype=np.float64)
+            stderr = np.asarray(estimate.stderr, dtype=np.float64)
+            diagnostics = {
+                "n_permutations": estimate.n_permutations,
+                "nu_empty": estimate.nu_empty,
+                "nu_full": estimate.nu_full,
+                "efficiency_residual": estimate.efficiency_residual,
+                "truncation_rate": estimate.truncation_rate,
+                "mean_prefix_fraction": estimate.mean_prefix_fraction,
+                "resumed_from": estimate.resumed_from,
+            }
+        row_ids = tabular_train.row_ids
+        row_hashes = tabular_train.row_sha256
+        data_hashes = {"file_sha256": file_sha256(Path(spec.data))}
+        run_model = spec.model
+
+    run_block: dict[str, object] = {
+        "config_hash": config_hash,
+        "seed": spec.seed,
+        "estimator": spec.estimator,
+        "truncation": spec.truncation if spec.estimator == "tmc" else "none",
+        "workers": spec.workers if spec.estimator == "tmc" else 1,
+        "model": run_model,
+        "validation_fraction": spec.validation_fraction,
+    }
+    metadata: dict[str, object] = {
+        "engine": _engine_metadata(),
+        "run": run_block,
+        "data": {"row_count": len(row_ids), **data_hashes},
+        "diagnostics": diagnostics,
+    }
+    table = ValuesTable(
+        row_ids=row_ids,
+        row_sha256=row_hashes,
+        phi=phi,
+        stderr=stderr,
+        metadata=metadata,
+    )
+
+    manifest = build_manifest(table, policy=spec.policy)
+    values_path = run_dir / "values.json"
+    manifest_path = run_dir / "manifest.json"
+    write_values(values_path, table)
+    write_manifest(manifest_path, manifest)
+    write_text_atomic(run_dir / "spec.json", canonical_dumps(spec.to_dict()) + "\n")
+
+    return JobResult(
+        job_id=job_id,
+        spec=spec,
+        table=table,
+        manifest=manifest,
+        values_path=values_path,
+        manifest_path=manifest_path,
+    )
+
+
+def _load_result(record: JobRecord, home: Path) -> JobResult:
+    run_dir = home / "runs" / record.job_id
+    values_path = run_dir / "values.json"
+    manifest_path = run_dir / "manifest.json"
+    spec = JobSpec.from_dict(record.spec)
+    table = read_values(values_path)
+    manifest = load_manifest(manifest_path)
+    return JobResult(
+        job_id=record.job_id,
+        spec=spec,
+        table=table,
+        manifest=manifest,
+        values_path=values_path,
+        manifest_path=manifest_path,
+        reused=True,
+    )
+
+
+def run_job(
+    spec: JobSpec,
+    *,
+    home: str | Path | None = None,
+    store: JobStore | None = None,
+    max_memory_bytes: int | None = None,
+    max_rows: int | None = None,
+) -> JobResult:
+    """Submit, execute, and record a job, reusing a completed identical run.
+
+    Raises:
+        JobConflictError: If an identical job is already running.
+        JobError, AdmissionError, ManifestError: From validation or execution.
+    """
+    home_path = default_home() if home is None else Path(home)
+    registry = JobStore(home_path) if store is None else store
+    if store is not None and home is None:
+        home_path = registry.home
+    record = registry.submit(spec)
+    if record.status == "completed":
+        return _load_result(record, home_path)
+    if record.status == "running":
+        raise JobConflictError(f"job {record.job_id} is already running")
+    registry.mark_running(record.job_id)
+    try:
+        result = execute(
+            spec,
+            home=home_path,
+            max_memory_bytes=max_memory_bytes,
+            max_rows=max_rows,
+        )
+    except BaseException as exc:
+        registry.mark_failed(record.job_id, f"{type(exc).__name__}: {exc}")
+        raise
+    registry.mark_succeeded(record.job_id, result.summary())
+    return replace(result, job_id=record.job_id, reused=False)
+
+
+def job_spec_from_json(text: str) -> JobSpec:
+    """Parse a JSON object into a validated :class:`JobSpec`."""
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise JobError(f"invalid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise JobError("job body must be a JSON object")
+    return JobSpec.from_dict(cast(dict[str, object], payload))
+
+
+__all__ = [
+    "AdmissionError",
+    "EmbeddingError",
+    "Estimator",
+    "IngestError",
+    "JobConflictError",
+    "JobError",
+    "JobRecord",
+    "JobResult",
+    "JobSpec",
+    "JobStore",
+    "ManifestError",
+    "ModelError",
+    "default_home",
+    "default_max_memory_bytes",
+    "default_max_rows",
+    "execute",
+    "job_spec_from_json",
+    "physical_memory_bytes",
+    "run_job",
+]

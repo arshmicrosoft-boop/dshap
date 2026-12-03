@@ -25,9 +25,10 @@ hard constraint, not a preference.
    numbered theorem or algorithm in [NOTICE](../NOTICE).
 2. **Never vendor external code**, not even under MIT, because provenance drift
    is how licence boundaries get lost.
-3. **Cross-validate outputs, not source.** External libraries are installed in a
-   separate environment (`bench-external` dependency group, Phase 6) and invoked
-   as black boxes: given the same game, they must agree on rankings.
+3. **Cross-validate outputs, not source.** External libraries would be installed
+   in a separate environment and invoked as black boxes: given the same game,
+   they must agree on rankings. This parity run has **not been executed yet**;
+   see the status note below.
 4. **Cite prior art** in `NOTICE` and in this file.
 
 ## What each project teaches (design only)
@@ -57,13 +58,14 @@ hard constraint, not a preference.
 - `Utility` + `CacheBackend` keyed by subset indices, which is what our
   `cache.py` does with `sha256(config ⊕ sorted subset ids)`.
 - Separating the permutation sampler from stopping criteria
-  (`RankCorrelation`, `StandardError`, `MaxUpdates`) matches our planned
-  `estimator.py`.
+  (`RankCorrelation`, `StandardError`, `MaxUpdates`) informs our split between
+  `runner.py` (sampling and scheduling) and `estimator.py` (uncertainty and
+  convergence diagnostics).
 - **Where we stay smaller:** no Ray, no Joblib, no distributed scheduler.
   `import dshap` pulls NumPy only; determinism comes from counter-based seeding
   rather than from serialising everything to one process.
 
-## Black-box benchmark protocol (Phase 6)
+## Black-box benchmark protocol (not yet executed)
 
 Parity is only meaningful if the *game* matches. The protocol:
 
@@ -78,3 +80,12 @@ Parity is only meaningful if the *game* matches. The protocol:
    KNN or normalises `nu` by `min(K, |S|)` instead of `K`, its values differ by
    construction. The comparison must state which `nu` is in force, or be
    discarded.
+
+## Status
+
+As of this release, the clean-room implementation is complete and tested against
+its own exhaustive oracle, but the external parity run described above has not
+been performed. The repository therefore makes **no claim** of numerical
+agreement with `amiratag/DataShapley`, `opendataval` or `pyDVL`. The in-repo
+benchmark (`benchmarks/bench_knn.py`) measures this engine only. Running the
+parity protocol is a documented next step, not a completed gate.

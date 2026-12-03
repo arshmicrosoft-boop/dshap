@@ -3,14 +3,83 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from collections.abc import Sequence
+from pathlib import Path
+from typing import cast
 
 import numpy as np
 
 from dshap._version import package_version
+from dshap.cache import SqliteValueCache
 from dshap.exact import exact_shapley
 from dshap.games import SyntheticGame
+from dshap.ingest import EmbeddingError, IngestError
+from dshap.jobs import (
+    AdmissionError,
+    JobConflictError,
+    JobError,
+    JobSpec,
+    default_home,
+    run_job,
+)
+from dshap.manifest import (
+    ManifestError,
+    PayoutPolicy,
+    build_manifest,
+    canonical_dumps,
+    load_manifest,
+    proof_for_row,
+    verify_inclusion,
+    verify_manifest,
+    write_manifest,
+)
+from dshap.models import ModelError
+from dshap.results import ValuesTable, read_values, write_values
 from dshap.tmc import tmc_shapley
+
+
+def _add_common(parser: argparse.ArgumentParser, *, tabular: bool) -> None:
+    parser.add_argument("--data", required=True, help="CSV file, or .npy embeddings for knn")
+    parser.add_argument("--output", type=Path, default=None, help="write values JSON here")
+    parser.add_argument("--manifest", type=Path, default=None, help="write manifest JSON here")
+    parser.add_argument("--seed", type=int, default=0, help="base seed (default: 0)")
+    parser.add_argument(
+        "--validation-fraction",
+        type=float,
+        default=0.2,
+        help="fraction of rows held out for scoring (default: 0.2)",
+    )
+    parser.add_argument(
+        "--policy",
+        choices=("shift", "clamp"),
+        default="shift",
+        help="how negative values are converted to payout weights (default: shift)",
+    )
+    if tabular:
+        parser.add_argument("--label-column", required=True, help="target column name")
+        parser.add_argument(
+            "--features",
+            default=None,
+            help="comma-separated feature columns (default: every other column)",
+        )
+        parser.add_argument(
+            "--model",
+            choices=("ridge", "centroid"),
+            default="ridge",
+            help="whitelisted tabular model (default: ridge)",
+        )
+        parser.add_argument("--ridge-alpha", type=float, default=1.0, help="L2 penalty")
+    else:
+        parser.add_argument("--labels", required=True, help="labels .npy or text file")
+        parser.add_argument("--k", type=int, default=10, help="neighbourhood size (default: 10)")
+        parser.add_argument("--max-queries", type=int, default=None, help="subsample queries")
+        parser.add_argument(
+            "--query-batch-size",
+            type=int,
+            default=None,
+            help="queries per similarity batch",
+        )
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -19,6 +88,12 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Data Shapley valuation engine (exact oracle + Monte Carlo estimators).",
     )
     parser.add_argument("--version", action="version", version=f"dshap {package_version()}")
+    parser.add_argument(
+        "--home",
+        type=Path,
+        default=None,
+        help="state directory (default: $DSHAP_HOME or ./.dshap)",
+    )
     commands = parser.add_subparsers(dest="command", required=True)
 
     demo = commands.add_parser(
@@ -33,6 +108,60 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Monte Carlo orderings to sample (default: 20000)",
     )
     demo.add_argument("--seed", type=int, default=0, help="base seed (default: 0)")
+
+    value = commands.add_parser("value", help="value a dataset")
+    estimators = value.add_subparsers(dest="estimator", required=True)
+
+    knn = estimators.add_parser("knn", help="exact KNN-Shapley over embeddings")
+    _add_common(knn, tabular=False)
+
+    tmc = estimators.add_parser("tmc", help="truncated Monte Carlo over a tabular model")
+    _add_common(tmc, tabular=True)
+    tmc.add_argument("--permutations", type=int, default=2000, help="orderings (default: 2000)")
+    tmc.add_argument("--workers", type=int, default=1, help="worker processes (default: 1)")
+    tmc.add_argument(
+        "--truncation",
+        choices=("none", "performance", "marginal"),
+        default="none",
+        help="early-stop policy (default: none)",
+    )
+    tmc.add_argument("--eps", type=float, default=1e-3, help="truncation tolerance")
+    tmc.add_argument(
+        "--no-checkpoint",
+        action="store_true",
+        help="disable the per-permutation checkpoint log",
+    )
+
+    exact = estimators.add_parser("exact", help="exhaustive Shapley values (n <= 16)")
+    _add_common(exact, tabular=True)
+
+    manifest = commands.add_parser("manifest", help="build and verify payout manifests")
+    manifest_commands = manifest.add_subparsers(dest="manifest_command", required=True)
+    build = manifest_commands.add_parser("build", help="build a manifest from a values file")
+    build.add_argument("--values", type=Path, required=True)
+    build.add_argument("--out", type=Path, required=True)
+    build.add_argument("--policy", choices=("shift", "clamp"), default=None)
+    verify = manifest_commands.add_parser("verify", help="verify a manifest offline")
+    verify.add_argument("--manifest", type=Path, required=True)
+    proof = manifest_commands.add_parser("proof", help="emit an inclusion proof")
+    proof.add_argument("--manifest", type=Path, required=True)
+    proof.add_argument("--row", required=True, help="row_id")
+
+    cache = commands.add_parser("cache", help="inspect the coalition cache")
+    cache_commands = cache.add_subparsers(dest="cache_command", required=True)
+    stats = cache_commands.add_parser("stats", help="show cache size and hit rate")
+    stats.add_argument("--path", type=Path, default=None, help="cache database path")
+
+    serve = commands.add_parser("serve", help="run the local HTTP API")
+    serve.add_argument("--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)")
+    serve.add_argument("--port", type=int, default=8787, help="port (default: 8787)")
+    serve.add_argument("--token", default=None, help="bearer token")
+    serve.add_argument(
+        "--data-root",
+        type=Path,
+        default=None,
+        help="only files under this directory are readable by the API",
+    )
     return parser
 
 
@@ -60,21 +189,207 @@ def _run_demo(n: int, permutations: int, seed: int) -> int:
     return 0
 
 
+def _value_spec(args: argparse.Namespace) -> JobSpec:
+    features = tuple(part.strip() for part in args.features.split(",")) if args.features else None
+    payload: dict[str, object] = {
+        "estimator": args.estimator,
+        "data": str(args.data),
+        "seed": args.seed,
+        "validation_fraction": args.validation_fraction,
+        "policy": args.policy,
+    }
+    if args.estimator == "knn":
+        payload.update(
+            {
+                "labels": args.labels,
+                "k": args.k,
+                "max_queries": args.max_queries,
+                "query_batch_size": args.query_batch_size,
+            }
+        )
+    else:
+        payload.update(
+            {
+                "label_column": args.label_column,
+                "feature_columns": list(features) if features else None,
+                "model": args.model,
+                "ridge_alpha": args.ridge_alpha,
+            }
+        )
+    if args.estimator == "tmc":
+        payload.update(
+            {
+                "n_permutations": args.permutations,
+                "workers": args.workers,
+                "truncation": args.truncation,
+                "eps": args.eps,
+                "checkpoint": not args.no_checkpoint,
+            }
+        )
+    return JobSpec.from_dict(payload)
+
+
+def _print_values(table: ValuesTable, limit: int = 12) -> None:
+    order = sorted(range(table.n), key=lambda index: -float(table.phi[index]))
+    print(f"{'rank':>5}  {'row_id':>16}  {'phi':>14}  {'stderr':>12}")
+    for rank, index in enumerate(order[:limit], start=1):
+        error = float(table.stderr[index])
+        error_text = "n/a" if not np.isfinite(error) else f"{error:.6f}"
+        print(
+            f"{rank:>5}  {table.row_ids[index]:>16}  "
+            f"{float(table.phi[index]):>14.6f}  {error_text:>12}"
+        )
+    if table.n > limit:
+        print(f"... {table.n - limit} more rows")
+
+
+def _run_value(args: argparse.Namespace, home: Path) -> int:
+    spec = _value_spec(args)
+    result = run_job(spec, home=home)
+    if args.output is not None:
+        write_values(args.output, result.table)
+    if args.manifest is not None:
+        write_manifest(args.manifest, result.manifest)
+    _print_values(result.table)
+    print()
+    print(f"job              : {result.job_id}")
+    print(f"rows             : {result.table.n}")
+    print(f"values           : {result.values_path}")
+    print(f"manifest         : {result.manifest_path}")
+    data_block = result.manifest.get("data")
+    if not isinstance(data_block, dict):
+        raise ManifestError("manifest has no data block")
+    print(f"merkle root      : {data_block.get('merkle_root')}")
+    print(f"self SHA-256     : {result.manifest['self_sha256']}")
+    print(f"reused           : {result.reused}")
+    return 0
+
+
+def _run_manifest(args: argparse.Namespace) -> int:
+    if args.manifest_command == "build":
+        table = read_values(args.values)
+        policy = cast(PayoutPolicy, args.policy or "shift")
+        manifest = build_manifest(table, policy=policy)
+        verification = verify_manifest(manifest)
+        write_manifest(args.out, manifest)
+        print(f"manifest         : {args.out}")
+        print(f"rows             : {verification.n_rows}")
+        print(f"merkle root      : {verification.merkle_root}")
+        print(f"self SHA-256     : {verification.self_sha256}")
+        return 0
+
+    manifest = load_manifest(args.manifest)
+    if args.manifest_command == "verify":
+        verification = verify_manifest(manifest)
+        print(f"OK: {verification.n_rows} rows")
+        print(f"merkle root      : {verification.merkle_root}")
+        print(f"self SHA-256     : {verification.self_sha256}")
+        return 0
+
+    proof = proof_for_row(manifest, args.row)
+    rows = manifest.get("rows")
+    if not isinstance(rows, list):
+        raise ManifestError("rows must be a list")
+    row_hash = ""
+    for row in rows:
+        if isinstance(row, dict) and row.get("row_id") == args.row:
+            row_hash = str(row.get("row_sha256", ""))
+            break
+    root = ""
+    data_block = manifest.get("data")
+    if isinstance(data_block, dict):
+        root = str(data_block.get("merkle_root", ""))
+    valid = verify_inclusion(row_hash, proof, root)
+    print(
+        canonical_dumps(
+            {
+                "row_id": args.row,
+                "row_sha256": row_hash,
+                "proof": [{"side": step.side, "hash": step.hash} for step in proof],
+                "merkle_root": root,
+                "valid": valid,
+            }
+        )
+    )
+    return 0 if valid else 1
+
+
+def _run_cache(args: argparse.Namespace, home: Path) -> int:
+    path = args.path if args.path is not None else home / "cache.sqlite"
+    with SqliteValueCache(path) as cache:
+        stats = cache.stats()
+    print(f"cache            : {path}")
+    print(f"entries          : {int(stats['entries'])}")
+    print(f"hits / misses    : {int(stats['hits'])} / {int(stats['misses'])}")
+    print(f"hit rate         : {stats['hit_rate']:.3f}")
+    return 0
+
+
+def _is_loopback(host: str) -> bool:
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _run_serve(args: argparse.Namespace, parser: argparse.ArgumentParser, home: Path) -> int:
+    import os
+
+    token = args.token or os.environ.get("DSHAP_AUTH_TOKEN")
+    if not _is_loopback(args.host) and not token:
+        parser.error("refusing to bind a non-loopback address without DSHAP_AUTH_TOKEN")
+    try:
+        from dshap.api import create_app
+    except ImportError:
+        print("the API extra is not installed; run: uv sync --extra api", file=sys.stderr)
+        return 1
+    app = create_app(
+        home=home,
+        token=token,
+        data_root=args.data_root,
+        bind_host=args.host,
+    )
+    import uvicorn
+
+    uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:  # noqa: RET503 - argparse.error is NoReturn
     """Entry point for the ``dshap`` console script."""
     parser = _build_parser()
     args = parser.parse_args(argv)
+    home = args.home if args.home is not None else default_home()
+    home = Path(home)
 
-    if args.command == "demo":
-        n = int(args.n)
-        permutations = int(args.permutations)
-        seed = int(args.seed)
-        if n < 1:
-            parser.error("--n must be positive")
-        if permutations < 1:
-            parser.error("--permutations must be positive")
-        if seed < 0:
-            parser.error("--seed must be non-negative")
-        return _run_demo(n, permutations, seed)
+    try:
+        if args.command == "demo":
+            n = int(args.n)
+            permutations = int(args.permutations)
+            seed = int(args.seed)
+            if n < 1:
+                parser.error("--n must be positive")
+            if permutations < 1:
+                parser.error("--permutations must be positive")
+            if seed < 0:
+                parser.error("--seed must be non-negative")
+            return _run_demo(n, permutations, seed)
+        if args.command == "value":
+            return _run_value(args, home)
+        if args.command == "manifest":
+            return _run_manifest(args)
+        if args.command == "cache":
+            return _run_cache(args, home)
+        if args.command == "serve":
+            return _run_serve(args, parser, home)
+    except (
+        AdmissionError,
+        EmbeddingError,
+        FileNotFoundError,
+        IngestError,
+        JobConflictError,
+        JobError,
+        ManifestError,
+        ModelError,
+    ) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
     parser.error(f"unknown command {args.command!r}")
