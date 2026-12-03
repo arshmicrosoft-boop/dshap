@@ -127,7 +127,9 @@ missing:
 - `sum(phi') == 0` → `ManifestError`; the builder never invents an equal split.
 - over-budget job → `AdmissionError` before training starts.
 - API maps `AdmissionError` to 413, containment violations to 403, missing jobs
-  to 404, a running duplicate to 409, and malformed specs to 400.
+  to 404, reading artifacts of a non-completed job to 409, and malformed specs
+  to 400. A `running` row left by a crash is reclaimed on resubmission rather
+  than refused, because checkpoints make replay safe.
 
 ## Phase gates
 
