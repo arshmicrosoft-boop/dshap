@@ -17,10 +17,11 @@ row_sha256 = SHA256(canonical_json({column: value, ...}))
 ```
 
 Re-quoting a CSV, changing line endings, or re-wrapping a record does not change
-the row's identity. Re-serialising a parsed value does not either, because the
-canonical form sorts keys, removes whitespace and writes ASCII. Raw-byte hashing
-would make two identical datasets produce different manifests depending on the
-exporter, which is worse than useless for settlement.
+the row's identity, because the hash is taken over parsed field values and the
+canonical form sorts keys, removes whitespace and writes ASCII. The fields are
+the parsed **strings**, so textual numeric formatting is identity-bearing:
+`1.50` and `1.5` are different records unless a pre-processing step normalises
+them. That is deliberate — the parser does not invent a numeric normal form.
 
 Embedding rows use `SHA256(label || 0x00 || float64_le(vector))`.
 
