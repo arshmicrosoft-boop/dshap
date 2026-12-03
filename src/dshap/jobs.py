@@ -45,6 +45,7 @@ from dshap.manifest import (
     build_manifest,
     canonical_dumps,
     load_manifest,
+    verify_manifest,
     write_manifest,
 )
 from dshap.models import AVAILABLE_MODELS, ModelError, ModelSpec, TabularTask
@@ -71,7 +72,7 @@ class AdmissionError(RuntimeError):
 
 
 class JobConflictError(RuntimeError):
-    """Raised when a job with the same id is already running."""
+    """Raised when a job completes while another process is trying to run it."""
 
 
 def default_home() -> Path:
@@ -342,6 +343,10 @@ class JobSpec:
                 "ridge_alpha": self.ridge_alpha,
                 "validation_fraction": self.validation_fraction,
                 "seed": self.seed,
+                # KNN-only parameters change the game; keep them scoped so a
+                # tabular cache is not fragmented by irrelevant fields.
+                "k": self.k if self.estimator == "knn" else None,
+                "max_queries": self.max_queries if self.estimator == "knn" else None,
             }
         except OSError as exc:
             raise JobError(f"cannot read job inputs: {exc}") from exc
@@ -353,6 +358,7 @@ class JobResult:
     """A completed run and the artifacts it wrote."""
 
     job_id: str
+    config_hash: str
     spec: JobSpec
     table: ValuesTable
     manifest: dict[str, object]
@@ -364,7 +370,7 @@ class JobResult:
         """Return the compact form used by the API and job store."""
         return {
             "job_id": self.job_id,
-            "config_hash": self.spec.config_hash(),
+            "config_hash": self.config_hash,
             "status": "completed",
             "row_count": self.table.n,
             "reused": self.reused,
@@ -442,13 +448,15 @@ class JobStore:
             job_id = digest[:32]
             connection.execute(
                 """
-                INSERT INTO jobs
+                INSERT OR IGNORE INTO jobs
                     (job_id, config_hash, spec_json, status, created_at)
                 VALUES (?, ?, ?, 'queued', ?)
                 """,
                 (job_id, digest, canonical_dumps(spec.to_dict()), time.time()),
             )
-            row = connection.execute("SELECT * FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
+            row = connection.execute(
+                "SELECT * FROM jobs WHERE config_hash = ?", (digest,)
+            ).fetchone()
         if row is None:  # pragma: no cover - insert followed by select
             raise JobConflictError(f"failed to create job {job_id}")
         return self._record(row)
@@ -492,18 +500,21 @@ class JobStore:
         serialises execution with a lock, so two live requests cannot race here.
         """
         with self._connect() as connection:
-            row = connection.execute(
-                "SELECT status FROM jobs WHERE job_id = ?", (job_id,)
-            ).fetchone()
-            if row is None:
-                raise JobError(f"unknown job {job_id}")
-            status = str(row["status"])
-            if status == "completed":
-                raise JobConflictError(f"job {job_id} is already completed")
-            connection.execute(
-                "UPDATE jobs SET status = 'running', started_at = ?, error = NULL WHERE job_id = ?",
+            cursor = connection.execute(
+                """
+                UPDATE jobs
+                SET status = 'running', started_at = ?, error = NULL
+                WHERE job_id = ? AND status != 'completed'
+                """,
                 (time.time(), job_id),
             )
+            if cursor.rowcount == 0:
+                row = connection.execute(
+                    "SELECT status FROM jobs WHERE job_id = ?", (job_id,)
+                ).fetchone()
+                if row is None:
+                    raise JobError(f"unknown job {job_id}")
+                raise JobConflictError(f"job {job_id} is already completed")
 
     def mark_succeeded(self, job_id: str, result: Mapping[str, object]) -> None:
         """Persist a successful result summary."""
@@ -565,12 +576,13 @@ def _knn_batch_size(
 ) -> int:
     base = (n_train + n_queries) * dim * 8
     if requested is not None:
-        estimate = base + n_train * requested * 45
+        batch = min(requested, n_queries)
+        estimate = base + n_train * batch * 45
         if estimate > limit:
             raise AdmissionError(
                 f"knn job needs about {estimate} bytes; the budget is {limit} bytes"
             )
-        return requested
+        return batch
     per_query = max(1, n_train * 45)
     available = max(0, limit - base)
     batch = max(1, min(n_queries, available // per_query))
@@ -598,8 +610,19 @@ def _check_admission(
     if spec.estimator == "knn":
         _knn_batch_size(n_train, n_queries, dim, spec.query_batch_size, limit)
         return
-    # Tabular: both splits, a Gram matrix for ridge, and a fixed working margin.
-    estimate = 2 * n_rows * dim * 8 + dim * dim * 8 + n_classes * dim * 8 + 16 * 1024 * 1024
+    # Tabular: the parent keeps the full frame plus both splits; each TMC worker
+    # receives its own copy of the training/validation split. The Gram matrix,
+    # design matrix, one-hot targets and score block are counted separately
+    # because they scale with rows and classes, not just with feature count.
+    workers = spec.workers if spec.estimator == "tmc" else 1
+    estimate = (
+        (3 + 2 * workers) * n_rows * dim * 8
+        + (dim + 1) ** 2 * 8
+        + n_train * (dim + 1) * 8
+        + n_train * n_classes * 8
+        + n_queries * n_classes * 8
+        + 16 * 1024 * 1024
+    )
     if estimate > limit:
         raise AdmissionError(
             f"tabular job needs about {estimate} bytes; the budget is {limit} bytes"
@@ -620,11 +643,15 @@ def execute(
     home: str | Path | None = None,
     max_memory_bytes: int | None = None,
     max_rows: int | None = None,
+    config_hash: str | None = None,
 ) -> JobResult:
     """Run a job and write ``values.json`` and ``manifest.json`` under ``home``.
 
     This is the only function that decides what a job means. Both transports call
     it, so the correctness and determinism gates cover the whole product.
+
+    ``config_hash`` lets a caller that already computed the content hash (the job
+    registry does) avoid reading every input file a second time.
 
     Raises:
         JobError: On invalid or missing inputs.
@@ -639,8 +666,8 @@ def execute(
     if row_limit < 1:
         raise JobError(f"max_rows must be positive, got {row_limit}")
 
-    config_hash = spec.config_hash()
-    job_id = config_hash[:32]
+    digest = spec.config_hash() if config_hash is None else config_hash
+    job_id = digest[:32]
     run_dir = home_path / "runs" / job_id
 
     if spec.estimator == "knn":
@@ -678,8 +705,10 @@ def execute(
             "n_queries": knn_result.n_queries,
             "query_batch_size": knn_result.query_batch_size,
             "estimated_peak_bytes": knn_result.estimated_peak_bytes,
+            "nu_empty": 0.0,
+            "nu_full": knn_result.nu_full,
             "truncation_rate": 0.0,
-            "efficiency_residual": 0.0,
+            "efficiency_residual": abs(float(phi.sum()) - knn_result.nu_full),
         }
         row_ids = knn_train.row_ids
         row_hashes = knn_train.row_sha256
@@ -768,7 +797,7 @@ def execute(
         run_model = spec.model
 
     run_block: dict[str, object] = {
-        "config_hash": config_hash,
+        "config_hash": digest,
         "seed": spec.seed,
         "estimator": spec.estimator,
         "truncation": spec.truncation if spec.estimator == "tmc" else "none",
@@ -799,6 +828,7 @@ def execute(
 
     return JobResult(
         job_id=job_id,
+        config_hash=digest,
         spec=spec,
         table=table,
         manifest=manifest,
@@ -814,8 +844,11 @@ def _load_result(record: JobRecord, home: Path) -> JobResult:
     spec = JobSpec.from_dict(record.spec)
     table = read_values(values_path)
     manifest = load_manifest(manifest_path)
+    # Reuse must not trust artifacts just because the job row says "completed".
+    verify_manifest(manifest)
     return JobResult(
         job_id=record.job_id,
+        config_hash=record.config_hash,
         spec=spec,
         table=table,
         manifest=manifest,
@@ -861,6 +894,7 @@ def run_job(
             home=home_path,
             max_memory_bytes=max_memory_bytes,
             max_rows=max_rows,
+            config_hash=record.config_hash,
         )
     except BaseException as exc:
         registry.mark_failed(record.job_id, f"{type(exc).__name__}: {exc}")

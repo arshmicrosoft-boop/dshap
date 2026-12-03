@@ -44,6 +44,35 @@ def test_non_numeric_feature_is_rejected_with_a_line_number(tmp_path):
         read_csv(path, label_column="label")
 
 
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_non_finite_feature_is_rejected_with_a_line_number(tmp_path, value):
+    path = tmp_path / "bad.csv"
+    path.write_text(f"x,label\n1,a\n{value},b\n", encoding="utf-8")
+    with pytest.raises(IngestError, match=":3: non-finite"):
+        read_csv(path, label_column="label")
+
+
+def test_missing_field_is_rejected(tmp_path):
+    path = tmp_path / "short.csv"
+    path.write_text("x,label\n1\n2,b\n", encoding="utf-8")
+    with pytest.raises(IngestError, match=":2: missing value"):
+        read_csv(path, label_column="label")
+
+
+def test_extra_fields_are_rejected(tmp_path):
+    path = tmp_path / "long.csv"
+    path.write_text("x,label\n1,a,extra\n2,b\n", encoding="utf-8")
+    with pytest.raises(IngestError, match="too many fields"):
+        read_csv(path, label_column="label")
+
+
+def test_duplicate_column_names_are_rejected(tmp_path):
+    path = tmp_path / "dup.csv"
+    path.write_text("x,x,label\n1,2,a\n3,4,b\n", encoding="utf-8")
+    with pytest.raises(IngestError, match="duplicate column"):
+        read_csv(path, label_column="label")
+
+
 def test_missing_label_column_is_rejected(make_csv):
     path = make_csv()
     with pytest.raises(IngestError, match="label column"):
@@ -85,3 +114,15 @@ def test_embedding_shape_mismatch_is_rejected(tmp_path):
     np.save(tmp_path / "l.npy", np.array(["a", "b"]))
     with pytest.raises(EmbeddingError, match="labels"):
         read_embeddings(tmp_path / "v.npy", tmp_path / "l.npy")
+
+
+def test_embeddings_need_at_least_two_rows_and_one_feature(tmp_path):
+    np.save(tmp_path / "one.npy", np.zeros((1, 2)))
+    np.save(tmp_path / "one_label.npy", np.array(["a"]))
+    with pytest.raises(EmbeddingError, match="at least 2"):
+        read_embeddings(tmp_path / "one.npy", tmp_path / "one_label.npy")
+
+    np.save(tmp_path / "flat.npy", np.zeros((3, 0)))
+    np.save(tmp_path / "flat_label.npy", np.array(["a", "b", "a"]))
+    with pytest.raises(EmbeddingError, match="at least one feature"):
+        read_embeddings(tmp_path / "flat.npy", tmp_path / "flat_label.npy")

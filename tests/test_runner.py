@@ -34,6 +34,24 @@ def test_torn_trailing_record_is_discarded(tmp_path):
         handle.write(b"\x00" * 20)  # a killed process mid-write
     loaded = log.load()
     assert list(loaded) == [0]
+    # The partial tail is removed, so the next append starts on a record boundary.
+    assert path.stat().st_size == len(b"DSHCK1\x00\x00") + 8 + log.record_size()
+
+
+def test_append_after_a_torn_tail_keeps_later_records_readable(tmp_path):
+    path = tmp_path / "ck.bin"
+    log = Checkpoint(path, 3)
+    log.append(PermutationSample(0, np.array([0.1, 0.2, 0.3]), False, 3))
+    with path.open("ab") as handle:
+        handle.write(b"\xff" * 20)  # torn record: header plus part of the body
+    assert list(log.load()) == [0]
+
+    log.append(PermutationSample(1, np.array([0.4, 0.5, 0.6]), True, 2))
+    loaded = log.load()
+    assert sorted(loaded) == [0, 1]
+    assert loaded[1].marginals.tobytes() == np.array([0.4, 0.5, 0.6]).tobytes()
+    assert loaded[1].truncated is True
+    assert loaded[1].prefix_len == 2
 
 
 def test_checkpoint_rejects_a_different_game_size(tmp_path):

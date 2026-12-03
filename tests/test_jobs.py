@@ -13,7 +13,7 @@ from dshap.jobs import (
     execute,
     run_job,
 )
-from dshap.manifest import verify_manifest
+from dshap.manifest import ManifestError, verify_manifest
 from dshap.results import read_values
 
 
@@ -81,6 +81,44 @@ def test_identical_submission_reuses_the_completed_job(make_csv, tmp_path):
     assert second.reused is True
     assert second.job_id == first.job_id
     assert read_values(second.values_path).phi.tobytes() == first_bytes
+
+
+def test_reuse_verifies_the_manifest_instead_of_trusting_it(make_csv, tmp_path):
+    spec = exact_spec(make_csv(n=12))
+    home = tmp_path / "state"
+    first = run_job(spec, home=home)
+    manifest = first.manifest_path.read_text(encoding="utf-8")
+    first.manifest_path.write_text(manifest.replace('"phi":', '"phi": 1', 1), encoding="utf-8")
+    with pytest.raises(ManifestError):
+        run_job(spec, home=home)
+
+
+def test_result_carries_the_hash_computed_by_the_registry(make_csv, tmp_path):
+    spec = exact_spec(make_csv(n=12))
+    home = tmp_path / "state"
+    result = run_job(spec, home=home)
+    record = JobStore(home).get(result.job_id)
+    assert record is not None
+    assert result.config_hash == record.config_hash
+    assert result.summary()["config_hash"] == result.config_hash
+
+
+def test_cache_namespace_includes_knn_parameters(make_csv, make_embeddings, tmp_path):
+    vectors, labels = make_embeddings(n=12)
+    assert (
+        knn_spec(vectors, labels, k=3).cache_namespace()
+        != knn_spec(vectors, labels, k=5).cache_namespace()
+    )
+    path = make_csv(n=12)
+    assert tmc_spec(path, k=3).cache_namespace() == tmc_spec(path, k=5).cache_namespace()
+
+
+def test_requested_knn_batch_larger_than_the_query_set_is_clamped(make_embeddings, tmp_path):
+    vectors, labels = make_embeddings(n=30)
+    spec = knn_spec(vectors, labels, query_batch_size=10_000)
+    result = run_job(spec, home=tmp_path / "state")
+    assert result.table.n == 22
+    assert result.table.metadata["diagnostics"]["query_batch_size"] == 8
 
 
 def test_running_row_is_reclaimed_after_a_crash(make_csv, tmp_path):

@@ -60,3 +60,20 @@ def test_unknown_keys_and_empty_subsets(tmp_path):
         cache.put(empty, 0.0)
         assert cache.get(empty) == 0.0
         assert time.time() > 0
+
+
+def test_concurrent_reads_and_writes_are_serialised(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    with SqliteValueCache(tmp_path / "c.sqlite") as cache:
+
+        def writer(offset: int) -> None:
+            for index in range(50):
+                key = subset_key([offset * 1000 + index])
+                cache.put(key, float(index))
+                assert cache.get(key) == float(index)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(writer, range(4)))
+
+        assert len(cache) == 200

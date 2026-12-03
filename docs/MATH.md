@@ -115,8 +115,9 @@ impossible. The cost is one sort per query: `O(N log N)`.
 
 ### Verified validity range
 
-The recurrence was checked against brute-force enumeration over `N in [2, 6]`,
-`K in [1, N+1]`, 200 random label vectors per cell:
+The recurrence was checked against brute-force enumeration over `N in [2, 7]`,
+`K in {1, 2, 3, 5}`, on randomly generated separable datasets (one per `(N, K)`
+cell), with absolute tolerance `1e-10`:
 
 | Regime | Max absolute error vs brute force |
 |---|---|
@@ -134,6 +135,18 @@ phi_i = 1[y_i = y_test] / K
 Using the recurrence there violates efficiency (`N=2, K=3` gives `sum(phi) =
 0.667` against `nu(D) = 0.333`). The implementation branches on `N < K` and a
 test pins both branches.
+
+### Diagnostics
+
+`KNNShapleyResult.nu_full` is the measured full-coalition utility,
+
+```
+nu(D) = mean_q (1/K) * sum_{k=1}^{K} 1[ y_{alpha_k(D)} = y_q ],
+```
+
+with `nu(()) = 0` stated rather than inferred. The reported efficiency residual is
+`|sum(phi) - nu_full|`. It is computed, not assumed: a hardcoded `0.0` would be a
+claim about correctness rather than evidence of it.
 
 ### Declared variants
 

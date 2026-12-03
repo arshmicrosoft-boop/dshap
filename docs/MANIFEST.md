@@ -110,8 +110,14 @@ falls back to an equal split — that would be inventing a valuation.
 Canonical form: sorted keys, no whitespace, ASCII only, and every float written
 with `format(x, ".17g")` (negative zero normalised). `self_sha256` covers the
 canonical body with that field removed. `dshap manifest verify` recomputes it,
-then recomputes the Merkle root, the payout weights and the integer apportionment
-from the recorded values and policy.
+then recomputes the Merkle root, the payout weights, the integer apportionment,
+and the `totals` fields from the recorded values and policy. Totals are compared
+with `rel_tol=1e-12, abs_tol=1e-12`; a looser tolerance would accept a settlement
+that has been materially altered.
+
+`diagnostics.nu_full` is present for KNN runs and is the measured full-coalition
+utility, so `efficiency_residual` is `|sum(phi) - nu_full|` rather than a
+hardcoded zero.
 
 ## What a manifest does not prove
 

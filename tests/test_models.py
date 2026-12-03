@@ -50,6 +50,25 @@ def test_ridge_handles_a_missing_class_without_changing_the_output_space():
     predictions = predict(train, train_labels, features, spec, n_classes=2)
     assert predictions.shape == (features.shape[0],)
     assert set(predictions).issubset({0, 1})
+    # A class absent from the coalition must never be predicted, even if its
+    # zero score would beat negative scores for the class that is present.
+    assert set(predictions) == {0}
+
+
+@pytest.mark.parametrize("name", AVAILABLE_MODELS)
+def test_models_never_predict_an_absent_class(name):
+    features, labels = dataset()
+    train = features[labels == 0]
+    train_labels = labels[labels == 0]
+    spec = ModelSpec.from_name(name)
+    predictions = predict(train, train_labels, features, spec, n_classes=2)
+    assert set(predictions) == {0}
+
+
+def test_labels_outside_the_declared_class_range_are_rejected():
+    features, labels = dataset()
+    with pytest.raises(ModelError, match="labels must be"):
+        predict(features, labels + 2, features, ModelSpec.from_name("ridge"), n_classes=2)
 
 
 def test_tabular_task_empty_coalition_is_zero_and_matches_direct_accuracy():
