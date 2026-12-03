@@ -835,8 +835,12 @@ def run_job(
 ) -> JobResult:
     """Submit, execute, and record a job, reusing a completed identical run.
 
+    A ``running`` row left behind by a killed process is reclaimed, because
+    checkpoints are what make that safe: the estimator replays what it can and
+    recomputes the rest from the same seeded streams.
+
     Raises:
-        JobConflictError: If an identical job is already running.
+        JobConflictError: If the recorded job completed between submit and run.
         JobError, AdmissionError, ManifestError: From validation or execution.
     """
     home_path = default_home() if home is None else Path(home)
@@ -846,8 +850,10 @@ def run_job(
     record = registry.submit(spec)
     if record.status == "completed":
         return _load_result(record, home_path)
-    if record.status == "running":
-        raise JobConflictError(f"job {record.job_id} is already running")
+    # A ``running`` row is what a crash leaves behind. Reclaiming it is the
+    # whole point of checkpoints; the API serialises live execution with a
+    # lock, and identical work is content-addressed, so a duplicate run is
+    # wasteful at worst, never wrong.
     registry.mark_running(record.job_id)
     try:
         result = execute(

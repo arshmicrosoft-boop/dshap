@@ -83,6 +83,24 @@ def test_identical_submission_reuses_the_completed_job(make_csv, tmp_path):
     assert read_values(second.values_path).phi.tobytes() == first_bytes
 
 
+def test_running_row_is_reclaimed_after_a_crash(make_csv, tmp_path):
+    spec = exact_spec(make_csv(n=12))
+    home = tmp_path / "state"
+    store = JobStore(home)
+    record = store.submit(spec)
+    store.mark_running(record.job_id)
+    assert store.get(record.job_id).status == "running"
+
+    # A killed process leaves ``running`` behind; rerunning must reclaim it,
+    # not refuse it. Checkpoints make the replay safe.
+    result = run_job(spec, home=home, store=store)
+    assert result.reused is False
+    assert result.job_id == record.job_id
+    completed = store.get(record.job_id)
+    assert completed.status == "completed"
+    assert completed.result is not None
+
+
 def test_editing_the_data_changes_the_job_identity(make_csv, tmp_path):
     path = make_csv(n=12)
     first = exact_spec(path).config_hash()
