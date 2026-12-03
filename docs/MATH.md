@@ -85,9 +85,10 @@ Two biases, both worth stating plainly:
 
 G-Shapley is a cheap column in a benchmark. It is not a substitute for TMC.
 
-## 5. KNN-Shapley (Jia et al. 2019, Theorem 1, Section 3.1) — Phase 2
+## 5. KNN-Shapley (Jia et al. 2019, Theorem 1, Section 3.1)
 
-For a single query `x_test` with label `y_test`, the utility is
+Implemented in `dshap.knn`. For a single query `x_test` with label `y_test`, the
+utility is
 
 ```
 nu(S) = (1/K) * sum_{k=1}^{min(K, |S|)} 1[ y_{alpha_k(S)} = y_test ]
@@ -138,6 +139,14 @@ Implemented: unweighted KNN classification, uniform vote, utility normalised by
 Not implemented: distance-weighted KNN, KNN regression, thresholded utility /
 piecewise utility differences. These are documented extension points, not stubs.
 
+### Independent cross-check
+
+`dshap.knn.mc` builds the same `nu` as a plain `ValueFunction` and runs the
+generic permutation sampler on it. This is not a speed-up — the exact recurrence
+is already `O(N log N)` per query — it is an adversarial second estimator used to
+cross-check the recurrence on datasets larger than brute-force enumeration can
+reach.
+
 ## 6. Complexity summary
 
 | Estimator | Cost | Memory |
@@ -145,4 +154,5 @@ piecewise utility differences. These are documented extension points, not stubs.
 | Exact | `O(n 2^n)` | `O(2^n)` |
 | TMC | `O(T n) * cost(nu)` | `O(n)` |
 | G-Shapley | `O(T n) * cost(step + score)` | `O(n)` |
-| KNN exact (Phase 2) | `O(M N log N)` | `O(N B)` query batch `B` |
+| KNN exact | `O(M N log N)` | `O(N B)` for query batch `B` |
+| KNN MC | `O(T n) * cost(nu)` | `O(N)` per evaluation |

@@ -27,7 +27,7 @@ jobs:
           enable-cache: true
 
       - name: Sync environment
-        run: uv sync --frozen
+        run: uv sync --frozen --extra api
 
       - name: Lint
         run: uv run ruff check .
@@ -43,3 +43,11 @@ jobs:
 
       - name: CLI smoke test
         run: uv run dshap demo --n 6 --permutations 500
+
+      - name: Examples
+        run: |
+          uv run python examples/02_noise_detection.py
+          uv run python examples/03_text_embeddings_knn.py
+
+      - name: Benchmark smoke test
+        run: uv run python benchmarks/bench_knn.py --n 500 --queries 20 --json benchmarks/results/ci.json

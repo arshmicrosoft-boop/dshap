@@ -6,35 +6,66 @@
         CLI (argparse)          HTTP API (FastAPI)          library
                  \                    |                       /
                   \                   |                      /
-                   +------- jobs.run_job(spec) --------------+
-                                    |
-                    +---------------+---------------+
-                    |                               |
-             tmc_shapley                     knn.exact (Phase 2)
-                    |                               |
-          permutation.scan_permutation          distances
-                    |
-               value.nu(subset)
-                    |
-            exact_shapley  (oracle, tests + n <= 16)
+                   +-------- jobs.run_job(spec) -------------+
+                                     |
+                              jobs.execute(spec)
+                                     |
+            +------------------------+------------------------+
+            |                                                 |
+       dshap.knn                                      dshap.tmc / dshap.exact
+            |                                                 |
+   similarity batches                              runner.iter_serial / iter_parallel
+            |                                                 |
+     exact recurrence                                permutation.scan_permutation
+                                                              |
+                                                        value.nu(subset)
+
+  ingest (CSV / .npy) -> canonical row ids + hashes -> models.TabularTask
+  results.ValuesTable -> manifest.build_manifest -> values.json + manifest.json
 ```
 
-The single execution path is the point. `run_job` is the only place that decides
-what to compute; transports only validate input and serialise output. If the
-API grew its own estimation loop, the determinism tests would stop covering it,
-and determinism is a contract, not a feature.
+The single execution path is the point. `jobs.execute` is the only place that
+decides what to compute; transports only validate input, enforce access rules and
+serialise output. If the API grew its own estimation loop, the determinism tests
+would stop covering it, and determinism is a contract, not a feature.
 
-## Modules (as of Phase 1)
+## Modules
 
 | Module | Responsibility |
 |---|---|
 | `dshap.value` | `ValueFunction` protocol, cache protocol, canonical coalition keys |
 | `dshap.exact` | exhaustive enumeration — the oracle |
 | `dshap.permutation` | per-permutation seeding, ordering scan, truncation policies |
+| `dshap.runner` | serial and process-pool execution, append-only checkpoints |
 | `dshap.tmc` | Monte Carlo driver: Welford mean/variance, diagnostics |
 | `dshap.gshap` | single-gradient-step driver |
-| `dshap.games` | synthetic games used by tests and the demo |
+| `dshap.knn` | exact KNN recurrence and MC fallback |
+| `dshap.cache` | SQLite/WAL coalition-value cache, namespaced by configuration |
+| `dshap.ingest` | CSV and `.npy` readers, canonical row hashes, deterministic splits |
+| `dshap.models` | whitelisted deterministic `ridge` and `centroid` models |
+| `dshap.results` | values-file schema, atomic writes |
+| `dshap.manifest` | canonical JSON, Merkle tree/proofs, payout apportionment |
+| `dshap.jobs` | `JobSpec`, job store, admission, `execute`, `run_job`, artifacts |
 | `dshap.cli` | console entry point |
+| `dshap.api` | FastAPI transport (optional `[api]` extra) |
+| `dshap.estimator` | confidence intervals, Spearman, split-half stability |
+| `dshap.games` | synthetic games used by tests and the demo |
+
+## Execution flow
+
+1. A transport parses a `JobSpec`. Unknown fields are rejected, not ignored.
+2. `JobSpec.config_hash()` folds in the resolved absolute input paths and the
+   SHA-256 of every input file. Identical content produces the same job id;
+   editing a file produces a new one.
+3. `run_job` inserts the job into `jobs.db`. A completed identical job is loaded
+   from disk and returned with `reused=True`; a failed job is retried; a
+   `running` row left by a crash is reclaimed.
+4. `execute` reads and splits the data, checks admission, runs the estimator,
+   then writes `spec.json`, `values.json` and `manifest.json` under
+   `runs/<job_id>/`.
+
+The API serialises step 3–4 under a global lock. That is a deliberate v1
+trade-off: one heavy job at a time beats an OOM kill halfway through a long run.
 
 ## Determinism contract
 
@@ -42,7 +73,7 @@ and determinism is a contract, not a feature.
 SeedSequence(entropy=base_seed, spawn_key=(k,)) -> PCG64 -> ordering k
 ```
 
-Derivation is O(1) per permutation and depends only on `(base_seed, k)`.
+Derivation is `O(1)` per permutation and depends only on `(base_seed, k)`.
 Therefore:
 
 - the result does not depend on how permutations are distributed across
@@ -50,32 +81,38 @@ Therefore:
 - an interrupted run resumes by recomputing permutations `k >= checkpoint`
   exactly as they would have been computed;
 - the same seed on Linux and Windows produces the same ordering sequence, since
-  PCG64 and SeedSequence are platform-independent and the cache key encoding is
-  explicitly little-endian.
+  PCG64 and SeedSequence are platform-independent and the cache/checkpoint
+  encodings are explicitly little-endian.
 
+Workers return per-permutation marginals; the parent applies Welford's
+recurrence in ascending permutation index. That is why `workers=1` and
+`workers=12` are bit-identical, and why resume equals an uninterrupted run.
 No module touches the global NumPy random state.
 
-## State layout (Phase 3+)
+## State layout
 
 ```
-$DSHAP_HOME/                 # default: ./.dshap/
-  cache.sqlite               # coalition value cache, WAL
-  jobs.db                    # job specs, status, idempotency keys
+$DSHAP_HOME/                   # default: ./.dshap/
+  cache.sqlite                 # coalition value cache, WAL
+  jobs.db                      # job specs, status, idempotency keys
+  data/                        # default API data root
   runs/<job_id>/
-    partials/perm-<k>.jsonl  # per-permutation checkpoints
-    values.parquet
-    manifest.json
-  embeddings/<sha256>.npy    # content-addressed embedding cache
+    spec.json                  # canonical job request
+    checkpoint.bin             # per-permutation checkpoint log (TMC)
+    values.json                # row ids, hashes, phi, stderr, metadata
+    manifest.json              # Merkle-committed payout manifest
 ```
 
-`DSHAP_HOME` overrides the default. Nothing is written outside it unless the
-caller passes an explicit allowed root.
+`DSHAP_HOME` overrides the default. The CLI writes only under it; the API reads
+only under `--data-root` and writes only under `DSHAP_HOME`.
 
 ## Numerical policy
 
 - Value accumulation, means and variances: `float64`.
-- Distances in the KNN engine (Phase 2): `float32`, since distance ranking is
-  decided by orders of magnitude, not the eighth decimal.
+- KNN similarity ranking: `float32` by default (the ranking is decided by orders
+  of magnitude, not the eighth decimal), with `float64` available.
+- Manifest floats use `format(x, ".17g")` and normalise negative zero, so the
+  committed bytes are stable.
 - Tolerances are stated per test as absolute values. `pytest.approx` defaults are
   banned because they are relative and hide small-value errors badly.
 
@@ -84,24 +121,28 @@ caller passes an explicit allowed root.
 No silent fallbacks. Unsupported options raise, and the message names what is
 missing:
 
-- `workers != 1` → `NotImplementedError` naming Phase 3.
 - `n > 16` for exact → `ValueError` pointing at `tmc_shapley`.
-- unknown truncation policy → `ValueError` at construction, before any compute.
+- unknown truncation or payout policy → `JobError` at spec construction, before
+  any compute.
+- `sum(phi') == 0` → `ManifestError`; the builder never invents an equal split.
+- over-budget job → `AdmissionError` before training starts.
+- API maps `AdmissionError` to 413, containment violations to 403, missing jobs
+  to 404, a running duplicate to 409, and malformed specs to 400.
 
 ## Phase gates
 
-| Phase | Gate |
-|---|---|
-| 1 | axioms, oracle agreement, MC convergence, bit-identical reruns |
-| 2 | KNN vs brute force for all `K`, efficiency per query, measured `N=10^6` |
-| 3 | `workers=1` vs `12` identical; kill -9 → resume identical |
-| 4 | canonical JSON byte-stability, Merkle proofs, bps sum == 10000 |
-| 5 | idempotent submit, auth refusal off-loopback, over-budget rejected pre-train |
-| 6 | one-command reproducible noise-detection benchmark |
+| Phase | Gate | Evidence |
+|---|---|---|
+| 1 | axioms, oracle agreement, MC convergence, bit-identical reruns | `tests/test_axioms.py`, `test_exact.py`, `test_tmc.py` |
+| 2 | KNN vs brute force for all `K`, `N < K` branch, measured benchmark | `tests/test_knn.py`, `benchmarks/results/knn.json` |
+| 3 | `workers=1` vs `workers=N` identical; resume equals uninterrupted | `tests/test_runner.py`, `test_jobs.py`, `test_cache.py` |
+| 4 | canonical JSON byte-stability, Merkle proofs, bps sum == 10000 | `tests/test_manifest.py` |
+| 5 | idempotent submit, auth refusal off-loopback, over-budget rejected pre-train | `tests/test_api.py` |
+| 6 | one-command noise-detection example and reproducible benchmark | `examples/02_noise_detection.py`, `benchmarks/bench_knn.py` |
 
 ## Deliberately absent
 
-Web UI, blockchain adapters, GPU kernels, multi-tenant auth, plugin loading of
-arbitrary model code. The last one is a security decision, not a scope decision:
-the API accepts only whitelisted model specs, because "load this pickle" is an
-RCE with extra steps.
+Web UI, blockchain adapters, GPU kernels, multi-tenant auth, distributed
+scheduling, plugin loading of arbitrary model code. The last one is a security
+decision, not a scope decision: the API accepts only whitelisted model specs,
+because "load this pickle" is an RCE with extra steps.

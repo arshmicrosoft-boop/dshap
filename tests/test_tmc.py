@@ -89,9 +89,9 @@ def test_truncation_diagnostics_are_reported():
     assert 0.0 < estimate.mean_prefix_fraction <= 1.0
 
 
-def test_parallel_workers_are_not_implemented_yet():
-    with pytest.raises(NotImplementedError, match="Phase 3"):
-        tmc_shapley(SyntheticGame(3, seed=0), 3, n_permutations=1, workers=4)
+def test_invalid_worker_count_is_rejected():
+    with pytest.raises(ValueError, match="workers"):
+        tmc_shapley(SyntheticGame(3, seed=0), 3, n_permutations=1, workers=0)
 
 
 @pytest.mark.parametrize("n, permutations", [(0, 10), (3, 0), (3, -1)])

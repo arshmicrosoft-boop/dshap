@@ -1,0 +1,35 @@
+[
+  {
+    "n": 1000,
+    "dim": 32,
+    "queries": 100,
+    "k": 10,
+    "seconds": 0.010375,
+    "rows_per_second": 96382.76,
+    "estimated_peak_bytes": 4100000,
+    "query_batch_size": 100,
+    "branch": "recurrence"
+  },
+  {
+    "n": 5000,
+    "dim": 32,
+    "queries": 100,
+    "k": 10,
+    "seconds": 0.045568,
+    "rows_per_second": 109725.16,
+    "estimated_peak_bytes": 20500000,
+    "query_batch_size": 100,
+    "branch": "recurrence"
+  },
+  {
+    "n": 20000,
+    "dim": 32,
+    "queries": 100,
+    "k": 10,
+    "seconds": 0.237231,
+    "rows_per_second": 84306.16,
+    "estimated_peak_bytes": 82000000,
+    "query_batch_size": 100,
+    "branch": "recurrence"
+  }
+]
