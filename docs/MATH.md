@@ -47,10 +47,14 @@ Algorithm 1 of Ghorbani & Zou (2019). Sample a permutation, walk it, and record
 `k`. Average over permutations.
 
 **Truncation.** Stop the walk once `nu(S_k) >= nu(D) - eps` and credit the
-remaining points zero. This is what makes the method affordable and it is the
-only source of bias in the estimator: the tail's true (usually small, sometimes
-negative) contributions are replaced by zeros, so values are biased downward.
-Truncation is therefore opt-in, and every result reports `truncation_rate`,
+remaining points zero. This is what makes the method affordable, and it changes
+the estimand: a truncated permutation credits `nu(S_stop) - nu(())` rather than
+`nu(D) - nu(())`. Because performance truncation guarantees
+`nu(S_stop) >= nu(D) - eps`, the aggregate can lose at most `eps` per permutation
+(and can exceed the full value if the prefix overshoots). Individual values can
+move either way — a truncated player is credited zero, which may be above or
+below its true marginal — so there is no per-player sign guarantee. Truncation is
+therefore opt-in, and every result reports `truncation_rate`,
 `mean_prefix_fraction` and the efficiency residual.
 
 **Why the residual is ~0 even though the estimate is random.** For a single
@@ -155,4 +159,4 @@ reach.
 | TMC | `O(T n) * cost(nu)` | `O(n)` |
 | G-Shapley | `O(T n) * cost(step + score)` | `O(n)` |
 | KNN exact | `O(M N log N)` | `O(N B)` for query batch `B` |
-| KNN MC | `O(T n) * cost(nu)` | `O(N)` per evaluation |
+| KNN MC | `O(T n)` value evaluations, each `O(|S| M)` | `O(N M)` for the match matrix |
