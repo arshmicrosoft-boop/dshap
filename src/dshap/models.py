@@ -155,7 +155,8 @@ def predict(
         scores = _ridge_scores(x, y, q, spec, n_classes)
     else:
         scores = _centroid_scores(x, y, q, n_classes)
-    return np.argmax(scores, axis=1).astype(np.int64, copy=False)
+    predictions: npt.NDArray[np.int64] = np.asarray(np.argmax(scores, axis=1), dtype=np.int64)
+    return predictions
 
 
 def accuracy(
