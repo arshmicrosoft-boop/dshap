@@ -35,6 +35,14 @@ from dshap.manifest import (
     write_manifest,
 )
 from dshap.models import ModelError
+from dshap.prune import (
+    PruneError,
+    plan_prune,
+    row_position,
+    write_prune_report,
+    write_pruned_csv,
+    write_pruned_embeddings,
+)
 from dshap.results import ValuesTable, read_values, write_values
 from dshap.tmc import tmc_shapley
 
@@ -146,6 +154,31 @@ def _build_parser() -> argparse.ArgumentParser:
     proof = manifest_commands.add_parser("proof", help="emit an inclusion proof")
     proof.add_argument("--manifest", type=Path, required=True)
     proof.add_argument("--row", required=True, help="row_id")
+
+    prune = commands.add_parser(
+        "prune",
+        help="drop low-value rows from a completed valuation and write a filtered dataset",
+    )
+    prune.add_argument("--values", type=Path, required=True, help="completed values.json")
+    prune.add_argument(
+        "--data", type=Path, required=True, help="original CSV or .npy embedding vectors"
+    )
+    prune.add_argument("--labels", type=Path, default=None, help="labels file for embeddings")
+    prune.add_argument("--out-data", type=Path, required=True, help="filtered dataset to write")
+    prune.add_argument("--out-labels", type=Path, default=None, help="filtered labels (embeddings)")
+    prune.add_argument("--report", type=Path, default=None, help="write the JSON report here")
+    policy = prune.add_mutually_exclusive_group()
+    policy.add_argument("--drop-negative", action="store_true", help="drop phi < 0 (default)")
+    policy.add_argument(
+        "--drop-bottom-pct",
+        type=float,
+        default=None,
+        metavar="PCT",
+        help="drop the lowest PCT%% of valued rows",
+    )
+    policy.add_argument(
+        "--threshold", type=float, default=None, help="drop rows with phi below this value"
+    )
 
     cache = commands.add_parser("cache", help="inspect the coalition cache")
     cache_commands = cache.add_subparsers(dest="cache_command", required=True)
@@ -314,6 +347,54 @@ def _run_manifest(args: argparse.Namespace) -> int:
     return 0 if valid else 1
 
 
+def _run_prune(args: argparse.Namespace) -> int:
+    table = read_values(args.values)
+    drop_negative = bool(args.drop_negative)
+    if not drop_negative and args.drop_bottom_pct is None and args.threshold is None:
+        drop_negative = True
+    plan = plan_prune(
+        table,
+        drop_negative=drop_negative,
+        drop_bottom_pct=args.drop_bottom_pct,
+        threshold=args.threshold,
+    )
+    keep = tuple(sorted(row_position(table.row_ids[index]) for index in plan.keep_indices()))
+    embeddings = args.labels is not None or args.data.suffix.lower() == ".npy"
+    if embeddings:
+        if args.data.suffix.lower() != ".npy":
+            raise PruneError("--labels is only valid when --data is a .npy vector file")
+        if args.labels is None:
+            raise PruneError("--labels is required when --data is .npy vectors")
+        if args.out_labels is None:
+            raise PruneError("--out-labels is required when pruning embeddings")
+        write_pruned_embeddings(args.data, args.labels, args.out_data, args.out_labels, keep)
+    else:
+        if args.out_labels is not None:
+            raise PruneError("--out-labels is only valid for embedding data")
+        write_pruned_csv(args.data, args.out_data, keep)
+
+    report = dict(plan.report)
+    report["values"] = str(args.values)
+    outputs: dict[str, str] = {"data": str(args.out_data)}
+    if args.out_labels is not None:
+        outputs["labels"] = str(args.out_labels)
+    report["outputs"] = outputs
+    if args.report is not None:
+        write_prune_report(args.report, report)
+
+    print(f"policy           : {report['policy']}")
+    print(f"threshold        : {report['threshold']}")
+    print(f"rows total       : {report['rows_total']}")
+    print(f"rows kept        : {report['rows_kept']}")
+    print(f"rows removed     : {report['rows_removed']}")
+    print(f"removed fraction : {cast(float, report['removed_fraction']):.3f}")
+    print(f"value recovered  : {cast(float, report['value_recovered']):.6f}")
+    print(f"dataset          : {args.out_data}")
+    if args.report is not None:
+        print(f"report           : {args.report}")
+    return 0
+
+
 def _run_cache(args: argparse.Namespace, home: Path) -> int:
     path = args.path if args.path is not None else home / "cache.sqlite"
     with SqliteValueCache(path) as cache:
@@ -375,6 +456,8 @@ def main(argv: Sequence[str] | None = None) -> int:  # noqa: RET503 - argparse.e
             return _run_value(args, home)
         if args.command == "manifest":
             return _run_manifest(args)
+        if args.command == "prune":
+            return _run_prune(args)
         if args.command == "cache":
             return _run_cache(args, home)
         if args.command == "serve":
@@ -388,6 +471,7 @@ def main(argv: Sequence[str] | None = None) -> int:  # noqa: RET503 - argparse.e
         JobError,
         ManifestError,
         ModelError,
+        PruneError,
     ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

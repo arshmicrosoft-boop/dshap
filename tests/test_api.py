@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -154,3 +156,55 @@ def test_listing_jobs_and_missing_jobs(make_csv, tmp_path):
     assert listing.status_code == 200
     assert len(listing.json()["jobs"]) == 1
     assert client.get("/v1/jobs/does-not-exist", headers=HEADERS).status_code == 404
+
+
+def test_prune_endpoint_writes_a_filtered_dataset(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    csv_path = make_csv(name="inputs/data.csv", n=12)
+    client = make_client(tmp_path, data_root=data_root)
+    job = client.post("/v1/jobs", json=payload_for(csv_path), headers=HEADERS).json()
+    response = client.post(
+        f"/v1/jobs/{job['job_id']}/prune",
+        json={"policy": "bottom-pct", "drop_bottom_pct": 20},
+        headers=HEADERS,
+    )
+    assert response.status_code == 200
+    report = response.json()
+    assert report["rows_total"] == 9
+    assert report["rows_removed"] == 2
+    assert Path(report["outputs"]["data"]).exists()
+    assert Path(report["outputs"]["values"]).exists()
+
+
+def test_prune_endpoint_rejects_an_unknown_policy(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    csv_path = make_csv(name="inputs/data.csv", n=12)
+    client = make_client(tmp_path, data_root=data_root)
+    job = client.post("/v1/jobs", json=payload_for(csv_path), headers=HEADERS).json()
+    response = client.post(
+        f"/v1/jobs/{job['job_id']}/prune",
+        json={"policy": "delete-everything"},
+        headers=HEADERS,
+    )
+    assert response.status_code == 400
+
+
+def test_prune_endpoint_rejects_fields_that_do_not_match_the_policy(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    csv_path = make_csv(name="inputs/data.csv", n=12)
+    client = make_client(tmp_path, data_root=data_root)
+    job = client.post("/v1/jobs", json=payload_for(csv_path), headers=HEADERS).json()
+    for body in (
+        {"policy": "negative", "threshold": 0.0},
+        {"policy": "bottom-pct", "drop_bottom_pct": 20, "threshold": 0.0},
+        {"drop_bottom_pct": 20},
+    ):
+        response = client.post(
+            f"/v1/jobs/{job['job_id']}/prune",
+            json=body,
+            headers=HEADERS,
+        )
+        assert response.status_code == 400, body

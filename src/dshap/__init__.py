@@ -13,6 +13,16 @@ from dshap.permutation import (
     permutation_rng,
     scan_permutation,
 )
+from dshap.prune import (
+    PruneError,
+    PrunePlan,
+    filter_values,
+    plan_prune,
+    row_position,
+    write_prune_report,
+    write_pruned_csv,
+    write_pruned_embeddings,
+)
 from dshap.tmc import ShapleyResult, tmc_shapley
 from dshap.value import (
     CachedValueFunction,
@@ -32,6 +42,8 @@ __all__ = [
     "GShapleyResult",
     "IncrementalModel",
     "PermutationResult",
+    "PruneError",
+    "PrunePlan",
     "ShapleyResult",
     "SyntheticGame",
     "Truncation",
@@ -40,10 +52,16 @@ __all__ = [
     "__version__",
     "draw_permutation",
     "exact_shapley",
+    "filter_values",
     "gshap_shapley",
     "package_version",
     "permutation_rng",
+    "plan_prune",
+    "row_position",
     "scan_permutation",
     "subset_key",
     "tmc_shapley",
+    "write_prune_report",
+    "write_pruned_csv",
+    "write_pruned_embeddings",
 ]

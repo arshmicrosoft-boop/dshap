@@ -39,11 +39,61 @@ from dshap.manifest import (
     verify_manifest,
 )
 from dshap.models import AVAILABLE_MODELS
-from dshap.results import ValuesError, read_values
+from dshap.prune import (
+    PruneError,
+    PrunePlan,
+    filter_values,
+    plan_prune,
+    row_position,
+    write_prune_report,
+    write_pruned_csv,
+    write_pruned_embeddings,
+)
+from dshap.results import ValuesError, ValuesTable, read_values, write_values
 
 
 def _is_loopback(host: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def _prune_number(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise PruneError(f"{name} must be a number")
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise PruneError(f"{name} must be a number, got {value!r}") from exc
+
+
+def _plan_from_payload(table: ValuesTable, payload: Mapping[str, object]) -> PrunePlan:
+    allowed = {"policy", "drop_bottom_pct", "threshold"}
+    unknown = sorted(set(payload) - allowed)
+    if unknown:
+        raise PruneError(f"unknown prune fields: {unknown}")
+    policy = payload.get("policy", "negative")
+    if policy == "negative":
+        extra = sorted(set(payload) - {"policy"})
+        if extra:
+            raise PruneError(f"policy 'negative' does not accept {extra}")
+        return plan_prune(table, drop_negative=True)
+    if policy == "bottom-pct":
+        extra = sorted(set(payload) - {"policy", "drop_bottom_pct"})
+        if extra:
+            raise PruneError(f"policy 'bottom-pct' does not accept {extra}")
+        if "drop_bottom_pct" not in payload:
+            raise PruneError("policy 'bottom-pct' requires drop_bottom_pct")
+        return plan_prune(
+            table,
+            drop_bottom_pct=_prune_number(payload["drop_bottom_pct"], "drop_bottom_pct"),
+        )
+    if policy == "threshold":
+        extra = sorted(set(payload) - {"policy", "threshold"})
+        if extra:
+            raise PruneError(f"policy 'threshold' does not accept {extra}")
+        if "threshold" not in payload:
+            raise PruneError("policy 'threshold' requires threshold")
+        return plan_prune(table, threshold=_prune_number(payload["threshold"], "threshold"))
+    raise PruneError(f"unknown prune policy {policy!r}")
 
 
 class _BodyLimitMiddleware:
@@ -242,6 +292,63 @@ def create_app(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
             ) from exc
         return table.to_dict()
+
+    @app.post("/v1/jobs/{job_id}/prune")
+    def prune_job(job_id: str, payload: dict[str, object]) -> dict[str, object]:
+        record = require_job(job_id)
+        if record.status != "completed":
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"job is {record.status}, not completed",
+            )
+        try:
+            spec = JobSpec.from_dict(record.spec)
+            _contained(spec.data, root)
+            if spec.labels is not None:
+                _contained(spec.labels, root)
+            table = read_values(home_path / "runs" / job_id / "values.json")
+            manifest = load_manifest(home_path / "runs" / job_id / "manifest.json")
+            verify_manifest(manifest)
+            plan = _plan_from_payload(table, payload)
+        except PruneError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (JobError, ManifestError, ValuesError, OSError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+            ) from exc
+
+        keep = tuple(sorted(row_position(table.row_ids[index]) for index in plan.keep_indices()))
+        out_dir = home_path / "runs" / job_id / "pruned"
+        outputs: dict[str, str] = {}
+        with execution_lock:
+            try:
+                if spec.estimator == "knn":
+                    if spec.labels is None:  # pragma: no cover - spec validation
+                        raise PruneError("knn job has no labels path")
+                    vectors_out = out_dir / "vectors.npy"
+                    labels_out = out_dir / "labels.npy"
+                    write_pruned_embeddings(spec.data, spec.labels, vectors_out, labels_out, keep)
+                    outputs = {"data": str(vectors_out), "labels": str(labels_out)}
+                else:
+                    data_out = out_dir / "data.csv"
+                    write_pruned_csv(spec.data, data_out, keep)
+                    outputs = {"data": str(data_out)}
+                values_out = out_dir / "values.json"
+                write_values(values_out, filter_values(table, plan))
+                outputs["values"] = str(values_out)
+                report = dict(plan.report)
+                report["job_id"] = job_id
+                report["outputs"] = outputs
+                write_prune_report(out_dir / "report.json", report)
+            except PruneError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+                ) from exc
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=str(exc)
+                ) from exc
+        return report
 
     @app.get("/v1/jobs/{job_id}/manifest")
     def get_manifest(job_id: str) -> dict[str, object]:
