@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
 from dshap.cli import main
+from dshap.ingest import read_csv
 from dshap.manifest import load_manifest, verify_manifest
 from dshap.results import read_values
 
@@ -118,3 +121,71 @@ def test_invalid_input_returns_a_nonzero_code(tmp_path, capsys):
     )
     assert code == 1
     assert "error:" in capsys.readouterr().err
+
+
+def test_prune_writes_a_filtered_dataset_and_report(make_csv, tmp_path, capsys):
+    csv_path = make_csv(n=12)
+    values_path = tmp_path / "values.json"
+    assert (
+        main(
+            [
+                "--home",
+                str(tmp_path / "state"),
+                "value",
+                "exact",
+                "--data",
+                str(csv_path),
+                "--label-column",
+                "label",
+                "--model",
+                "centroid",
+                "--validation-fraction",
+                "0.25",
+                "--output",
+                str(values_path),
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    pruned_path = tmp_path / "pruned.csv"
+    report_path = tmp_path / "prune-report.json"
+    code = main(
+        [
+            "prune",
+            "--values",
+            str(values_path),
+            "--data",
+            str(csv_path),
+            "--out-data",
+            str(pruned_path),
+            "--report",
+            str(report_path),
+            "--drop-bottom-pct",
+            "25",
+        ]
+    )
+    assert code == 0
+    # 9 valued rows; 25% is 3 removed, 6 kept.
+    assert read_csv(pruned_path, label_column="label").n == 6
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["rows_total"] == 9
+    assert report["rows_removed"] == 3
+    assert "rows removed" in capsys.readouterr().out
+
+    code = main(
+        [
+            "prune",
+            "--values",
+            str(values_path),
+            "--data",
+            str(csv_path),
+            "--labels",
+            str(csv_path),
+            "--out-data",
+            str(tmp_path / "bad.csv"),
+        ]
+    )
+    assert code == 1
+    assert "only valid" in capsys.readouterr().err
