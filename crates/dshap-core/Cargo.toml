@@ -1,0 +1,19 @@
+[package]
+name = "dshap-core"
+description = "High-performance Data Shapley core: zero-copy Merkle ingestion, KNN-Shapley, and cryptographic commitments."
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+blake3 = "1.6"
+hex = "0.4"
+rayon = "1.10"
+memmap2 = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ndarray = "0.16"
+thiserror = "2.0"
+
+[lib]
+path = "src/lib.rs"

@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dshap-core",
+    "crates/dshap-python",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+sha2 = { version = "0.10", default-features = false }
+blake3 = "1.6"
+rayon = "1.10"
+memmap2 = "0.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+ndarray = "0.16"
+thiserror = "2.0"
+pyo3 = { version = "0.23", features = ["extension-module"] }
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[profile.dev]
+opt-level = 2

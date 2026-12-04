@@ -25,3 +25,6 @@ htmlcov/
 *.npy
 *.npz
 !tests/data/**
+
+# rust
+target/

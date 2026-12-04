@@ -1,0 +1,309 @@
+//! PyO3 bindings for dshap-core.
+//!
+//! Exposes the Rust engine to Python so ML engineers can `pip install dshap`
+//! and drop Merkle verification + KNN-Shapley into PyTorch DataLoaders and
+//! HuggingFace pipelines with two lines of code.
+
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyList, PyTuple};
+
+use dshap_core::{
+    hash, ingest, knn, merkle, DshapCoreError, MerkleTree,
+};
+
+/// Helper: convert any DshapCoreError into a PyValueError.
+fn core_err_to_py(err: DshapCoreError) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
+/// Python-facing Merkle proof step.
+#[pyclass]
+#[derive(Clone)]
+struct PyMerkleProofStep {
+    side: String,
+    hash: String,
+}
+
+#[pymethods]
+impl PyMerkleProofStep {
+    #[getter]
+    fn side(&self) -> String {
+        self.side.clone()
+    }
+    #[getter]
+    fn hash(&self) -> String {
+        self.hash.clone()
+    }
+    fn __repr__(&self) -> String {
+        format!("MerkleProofStep(side={}, hash={})", self.side, self.hash)
+    }
+}
+
+/// Python-facing Merkle proof.
+#[pyclass]
+#[derive(Clone)]
+struct PyMerkleProof {
+    row_sha256: String,
+    steps: Vec<PyMerkleProofStep>,
+    root: String,
+}
+
+#[pymethods]
+impl PyMerkleProof {
+    #[getter]
+    fn row_sha256(&self) -> String {
+        self.row_sha256.clone()
+    }
+    #[getter]
+    fn steps(&self, py: Python) -> PyResult<PyObject> {
+        let list = PyList::empty(py);
+        for step in &self.steps {
+            list.append(PyMerkleProofStep {
+                side: step.side.clone(),
+                hash: step.hash.clone(),
+            })?;
+        }
+        Ok(list.into())
+    }
+    #[getter]
+    fn root(&self) -> String {
+        self.root.clone()
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "MerkleProof(row_sha256={}, steps={}, root={})",
+            self.row_sha256,
+            self.steps.len(),
+            self.root
+        )
+    }
+}
+
+/// Python-facing KNN-Shapley result.
+#[pyclass]
+#[derive(Clone)]
+struct PyKNNShapleyResult {
+    phi: Vec<f64>,
+    n: usize,
+    n_queries: usize,
+    k: usize,
+    query_batch_size: usize,
+    estimated_peak_bytes: usize,
+    branch: String,
+    nu_full: f64,
+}
+
+#[pymethods]
+impl PyKNNShapleyResult {
+    #[getter]
+    fn phi(&self, py: Python) -> PyResult<PyObject> {
+        let list = PyList::empty(py);
+        for v in &self.phi {
+            list.append(*v)?;
+        }
+        Ok(list.into())
+    }
+    #[getter]
+    fn n(&self) -> usize {
+        self.n
+    }
+    #[getter]
+    fn n_queries(&self) -> usize {
+        self.n_queries
+    }
+    #[getter]
+    fn k(&self) -> usize {
+        self.k
+    }
+    #[getter]
+    fn query_batch_size(&self) -> usize {
+        self.query_batch_size
+    }
+    #[getter]
+    fn estimated_peak_bytes(&self) -> usize {
+        self.estimated_peak_bytes
+    }
+    #[getter]
+    fn branch(&self) -> String {
+        self.branch.clone()
+    }
+    #[getter]
+    fn nu_full(&self) -> f64 {
+        self.nu_full
+    }
+    fn __repr__(&self) -> String {
+        format!(
+            "KNNShapleyResult(n={}, n_queries={}, k={}, branch={}, nu_full={})",
+            self.n, self.n_queries, self.k, self.branch, self.nu_full
+        )
+    }
+}
+
+/// Compute the RFC 6962 Merkle root over row SHA-256 hex digests.
+#[pyfunction]
+fn compute_merkle_root(row_hashes: Bound<'_, PyList>) -> PyResult<String> {
+    let hashes: Vec<String> = row_hashes
+        .iter()
+        .map(|item| {
+            item.extract::<String>()
+                .map_err(|e| PyValueError::new_err(format!("row hash must be a string: {e}")))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    merkle::merkle_root(&hashes).map_err(core_err_to_py)
+}
+
+/// Generate a Merkle inclusion proof for the row at `index`.
+#[pyfunction]
+fn generate_merkle_proof(
+    row_hashes: Bound<'_, PyList>,
+    index: usize,
+) -> PyResult<PyMerkleProof> {
+    let hashes: Vec<String> = row_hashes
+        .iter()
+        .map(|item| {
+            item.extract::<String>()
+                .map_err(|e| PyValueError::new_err(format!("row hash must be a string: {e}")))
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let proof = merkle::merkle_proof(&hashes, index).map_err(core_err_to_py)?;
+    Ok(PyMerkleProof {
+        row_sha256: proof.row_sha256,
+        steps: proof
+            .steps
+            .into_iter()
+            .map(|s| PyMerkleProofStep {
+                side: s.side,
+                hash: s.hash,
+            })
+            .collect(),
+        root: proof.root,
+    })
+}
+
+/// Verify a Merkle inclusion proof against a root.
+#[pyfunction]
+fn verify_merkle_proof(row_sha256: &str, proof: &PyMerkleProof, root: &str) -> PyResult<bool> {
+    let core_proof = merkle::MerkleProof {
+        row_sha256: proof.row_sha256.clone(),
+        steps: proof
+            .steps
+            .iter()
+            .map(|s| merkle::MerkleProofStep {
+                side: s.side.clone(),
+                hash: s.hash.clone(),
+            })
+            .collect(),
+        root: proof.root.clone(),
+    };
+    merkle::verify_inclusion(row_sha256, &core_proof, root).map_err(core_err_to_py)
+}
+
+/// Build a MerkleTree from pairs of (row_id, row_sha256) and return root.
+#[pyfunction]
+fn build_merkle_tree(pairs: Bound<'_, PyList>) -> PyResult<(String, Vec<String>)> {
+    let mut vec: Vec<(String, String)> = Vec::new();
+    for item in pairs.iter() {
+        let tuple = item.downcast::<PyTuple>()?;
+        let row_id: String = tuple.get_item(0)?.extract()?;
+        let row_hash: String = tuple.get_item(1)?.extract()?;
+        vec.push((row_id, row_hash));
+    }
+    let tree = MerkleTree::build(vec).map_err(core_err_to_py)?;
+    let ids: Vec<String> = tree.row_ids.clone();
+    Ok((tree.root, ids))
+}
+
+/// Hash every line of a file using BLAKE3. Returns list of (index, hex_hash).
+#[pyfunction]
+fn hash_file_lines(path: &str) -> PyResult<Vec<(usize, String)>> {
+    let std_path = std::path::Path::new(path);
+    let hashes = ingest::hash_file_lines(std_path).map_err(core_err_to_py)?;
+    Ok(hashes
+        .into_iter()
+        .map(|(i, h)| (i, hex::encode(h)))
+        .collect())
+}
+
+/// Stream lines from a file. Returns list of line strings.
+#[pyfunction]
+fn stream_file_lines(path: &str) -> PyResult<Vec<String>> {
+    let std_path = std::path::Path::new(path);
+    let chunks = ingest::stream_lines(std_path).map_err(core_err_to_py)?;
+    Ok(chunks
+        .into_iter()
+        .map(|c| String::from_utf8_lossy(&c.bytes).to_string())
+        .collect())
+}
+
+/// Compute SHA-256 of raw bytes, return hex.
+#[pyfunction]
+fn sha256_hex(data: &[u8]) -> String {
+    hash::sha256_hex(data)
+}
+
+/// Compute BLAKE3 of raw bytes, return hex.
+#[pyfunction]
+fn blake3_hex(data: &[u8]) -> String {
+    hash::blake3_hex(data)
+}
+
+/// Compute exact KNN-Shapley values.
+#[pyfunction]
+#[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0))]
+fn knn_shapley_py(
+    train: Vec<f64>,
+    train_labels: Vec<i64>,
+    n: usize,
+    dim: usize,
+    queries: Vec<f64>,
+    query_labels: Vec<i64>,
+    m: usize,
+    query_dim: usize,
+    k: usize,
+    query_batch_size: Option<usize>,
+    max_queries: Option<usize>,
+    seed: u64,
+) -> PyResult<PyKNNShapleyResult> {
+    let result = knn::knn_shapley(
+        &train, &train_labels, n, dim,
+        &queries, &query_labels, m, query_dim,
+        k, query_batch_size, max_queries, seed,
+    )
+    .map_err(core_err_to_py)?;
+    Ok(PyKNNShapleyResult {
+        phi: result.phi,
+        n: result.n,
+        n_queries: result.n_queries,
+        k: result.k,
+        query_batch_size: result.query_batch_size,
+        estimated_peak_bytes: result.estimated_peak_bytes,
+        branch: result.branch,
+        nu_full: result.nu_full,
+    })
+}
+
+/// Return `min(K, i) / i / K` for `i = 1 .. n-1`.
+#[pyfunction]
+fn knn_ratio_vector_py(n: usize, k: usize) -> PyResult<Vec<f64>> {
+    knn::knn_ratio_vector(n, k).map_err(core_err_to_py)
+}
+
+/// Python module definition.
+#[pymodule]
+fn dshap_python(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyMerkleProofStep>()?;
+    m.add_class::<PyMerkleProof>()?;
+    m.add_class::<PyKNNShapleyResult>()?;
+    m.add_function(pyo3::wrap_pyfunction!(compute_merkle_root, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(generate_merkle_proof, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(verify_merkle_proof, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(build_merkle_tree, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(hash_file_lines, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(stream_file_lines, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(sha256_hex, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(blake3_hex, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(knn_shapley_py, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(knn_ratio_vector_py, m)?)?;
+    Ok(())
+}

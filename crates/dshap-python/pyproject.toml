@@ -1,0 +1,32 @@
+[build-system]
+requires = ["maturin>=1.0,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "dshap"
+version = "0.1.0"
+description = "High-performance Data Shapley core engine (Rust) with PyO3 bindings for Python ML pipelines."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "dshap contributors" }]
+keywords = ["data-valuation", "shapley", "merkle", "knn", "provenance", "ai"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security :: Cryptography",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3", "numpy>=2.0"]
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "dshap_python"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
