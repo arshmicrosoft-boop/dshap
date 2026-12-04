@@ -40,7 +40,15 @@ batch size and estimator. Jobs whose estimate exceeds the budget are rejected
 One heavy job at a time: the API holds a global execution lock. An OOM kill
 halfway through a two-hour run is a worse outcome than a fast rejection.
 
-### 4. Path containment
+### 4. Request body limit
+
+POST/PUT/PATCH bodies are counted as they stream through ASGI and rejected with
+`413` once they exceed `max_body_bytes` (default 1 MiB). The limit is enforced
+before JSON parsing, so a request cannot make the server allocate an unbounded
+body first. It is configurable per app for callers that legitimately need larger
+specs.
+
+### 5. Path containment
 
 Every path from a request is resolved and checked for containment in the
 configured data root using path semantics
@@ -48,25 +56,27 @@ configured data root using path semantics
 and symlinks both defeat prefix checks. The default root is `<home>/data`.
 Missing files are 404; escapes are 403.
 
-### 5. No uploads
+### 6. No uploads
 
 v1 has no multipart upload endpoint. The API reads files that already exist under
 the data root. That removes the entire class of "parse this attacker-controlled
 body into memory" bugs, and the caller can pre-place data with normal filesystem
 permissions. Row-count and memory caps still apply to those files.
 
-### 6. Minimal core
+### 7. Minimal core
 
 `import dshap` pulls NumPy only. FastAPI and Uvicorn live in `[api]`;
 sentence-transformers lives in `[text]`; pyarrow lives in `[tables]`. A library
 user should never inherit a web server or a model download.
 
-### 7. Verifiable outputs
+### 8. Verifiable outputs
 
 Every job writes a canonical `manifest.json` whose self-hash, Merkle root, payout
 weights and integer apportionment can be recomputed offline with
 `dshap manifest verify`. Tampering with a row, a value or a payout fails
-verification; the manifest is not trusted because it was produced locally.
+verification; the manifest is not trusted because it was produced locally. Reuse
+and proof endpoints verify the manifest before serving it, so a modified artifact
+cannot be laundered through a stale job row.
 
 ## Out of scope for v1
 
