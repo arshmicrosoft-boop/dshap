@@ -20,7 +20,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -100,7 +100,10 @@ def physical_memory_bytes() -> int | None:
 
         status = _MemoryStatus()
         status.dwLength = ctypes.sizeof(_MemoryStatus)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        # ``ctypes.windll`` is Windows-only, so it is absent from the Linux stubs.
+        # The branch is never executed there, but mypy still has to type-check it.
+        kernel32 = cast(Any, ctypes).windll.kernel32
+        if kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
             return int(status.ullTotalPhys)
         return None
     sysconf = getattr(os, "sysconf", None)
