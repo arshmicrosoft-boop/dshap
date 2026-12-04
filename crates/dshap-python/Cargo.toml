@@ -1,0 +1,20 @@
+[package]
+name = "dshap-python"
+description = "PyO3 bindings for dshap-core: pip-installable Rust engine for Python ML pipelines."
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+dshap-core = { path = "../dshap-core" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+hex = "0.4"
+
+[lib]
+name = "dshap_python"
+crate-type = ["cdylib"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
