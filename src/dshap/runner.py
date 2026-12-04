@@ -98,11 +98,25 @@ class Checkpoint:
         body = raw[_FILE_HEADER_BYTES:]
         size = self.record_size()
         complete = len(body) // size
+        valid_bytes = _FILE_HEADER_BYTES + complete * size
+        if len(raw) != valid_bytes:
+            # A killed process can leave a partial record. Drop it now: appending
+            # after a partial tail would misalign every later record, and the
+            # next load would silently decode garbage as marginals.
+            with self._path.open("r+b") as handle:
+                handle.truncate(valid_bytes)
         out: dict[int, PermutationSample] = {}
         for position in range(complete):
             offset = position * size
             header = np.frombuffer(body, dtype="<i8", count=4, offset=offset)
             index = int(header[0])
+            prefix_len = int(header[3])
+            if index < 0:
+                raise ValueError(f"{self._path} contains a negative permutation index")
+            if index in out:
+                raise ValueError(f"{self._path} contains duplicate permutation {index}")
+            if not 0 <= prefix_len <= self._n:
+                raise ValueError(f"{self._path} has prefix_len {prefix_len} outside [0, {self._n}]")
             values = np.frombuffer(
                 body, dtype="<f8", count=self._n, offset=offset + _RECORD_HEADER_BYTES
             )
@@ -110,7 +124,7 @@ class Checkpoint:
                 index=index,
                 marginals=values.astype(np.float64, copy=True),
                 truncated=bool(int(header[2])),
-                prefix_len=int(header[3]),
+                prefix_len=prefix_len,
             )
         return out
 

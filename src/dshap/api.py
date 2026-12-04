@@ -16,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, status
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from dshap._version import package_version
 from dshap.jobs import (
@@ -43,6 +44,35 @@ from dshap.results import ValuesError, read_values
 
 def _is_loopback(host: str) -> bool:
     return host in {"127.0.0.1", "localhost", "::1"}
+
+
+class _BodyLimitMiddleware:
+    """Reject oversized request bodies before JSON parsing allocates them."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope.get("method") not in {"POST", "PUT", "PATCH"}:
+            await self.app(scope, receive, send)
+            return
+
+        received = 0
+
+        async def limited_receive() -> Message:
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message["body"])
+                if received > self.max_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        detail=f"request body exceeds {self.max_bytes} bytes",
+                    )
+            return message
+
+        await self.app(scope, limited_receive, send)
 
 
 def _record_payload(record: JobRecord) -> dict[str, object]:
@@ -81,6 +111,7 @@ def create_app(
     bind_host: str = "127.0.0.1",
     max_memory_bytes: int | None = None,
     max_rows: int | None = None,
+    max_body_bytes: int = 1_048_576,
 ) -> FastAPI:
     """Build the API application.
 
@@ -92,6 +123,7 @@ def create_app(
         bind_host: Used for the fail-closed off-loopback check.
         max_memory_bytes: Admission budget; defaults to 60% of physical RAM.
         max_rows: Row cap; defaults to ``DSHAP_MAX_ROWS`` or one million.
+        max_body_bytes: Maximum accepted request body, checked while streaming.
 
     Raises:
         RuntimeError: When binding a non-loopback address without a token.
@@ -124,6 +156,7 @@ def create_app(
         description="Data Shapley valuation with a Merkle-committed payout manifest.",
         dependencies=[Depends(authenticate)],
     )
+    app.add_middleware(_BodyLimitMiddleware, max_bytes=max_body_bytes)
     app.state.store = store
     app.state.home = home_path
     app.state.data_root = root
@@ -237,6 +270,7 @@ def create_app(
             )
         try:
             manifest = load_manifest(home_path / "runs" / job_id / "manifest.json")
+            verify_manifest(manifest)
             proof = proof_for_row(manifest, row_id)
             raw_rows = manifest.get("rows")
             if not isinstance(raw_rows, list):

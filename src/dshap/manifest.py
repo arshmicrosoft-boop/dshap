@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -106,7 +107,7 @@ def _sha256_hex(data: bytes) -> str:
 def _leaf_hash(row_sha256: str) -> str:
     try:
         raw = bytes.fromhex(row_sha256)
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         raise ManifestError(f"row hash {row_sha256!r} is not hexadecimal") from exc
     if len(raw) != 32:
         raise ManifestError(f"row hash {row_sha256!r} is not a SHA-256 digest")
@@ -190,6 +191,8 @@ def transform_values(phi: npt.ArrayLike, policy: PayoutPolicy) -> npt.NDArray[np
     values = np.asarray(phi, dtype=np.float64)
     if values.ndim != 1:
         raise ManifestError("phi must be one-dimensional")
+    if values.size == 0:
+        raise ManifestError("phi must not be empty")
     if not np.all(np.isfinite(values)):
         raise ManifestError("phi contains non-finite values")
     if policy == "shift":
@@ -209,6 +212,8 @@ def apportion_bps(values: npt.ArrayLike, row_ids: Sequence[str]) -> list[int]:
     weights = np.asarray(values, dtype=np.float64)
     if weights.ndim != 1 or weights.shape[0] != len(row_ids):
         raise ManifestError("values and row_ids must have matching lengths")
+    if any(not isinstance(row_id, str) for row_id in row_ids):
+        raise ManifestError("row_ids must be strings")
     if len(set(row_ids)) != len(row_ids):
         raise ManifestError("row_ids must be unique")
     if not np.all(np.isfinite(weights)) or np.any(weights < 0.0):
@@ -399,11 +404,19 @@ def verify_manifest(manifest: Mapping[str, object]) -> ManifestVerification:
         raise ManifestError("payout_bps do not match the recorded policy and values")
 
     totals = _mapping(body.get("totals"), "totals")
-    if not np.isclose(_as_float(totals.get("phi_sum"), "totals.phi_sum"), float(np.sum(phi))):
+    if not math.isclose(
+        _as_float(totals.get("phi_sum"), "totals.phi_sum"),
+        float(np.sum(phi)),
+        rel_tol=1e-12,
+        abs_tol=1e-12,
+    ):
         raise ManifestError("totals.phi_sum does not match the rows")
     destroyed = float(np.minimum(np.asarray(phi, dtype=np.float64), 0.0).sum())
-    if not np.isclose(
-        _as_float(totals.get("value_destroyed"), "totals.value_destroyed"), destroyed
+    if not math.isclose(
+        _as_float(totals.get("value_destroyed"), "totals.value_destroyed"),
+        destroyed,
+        rel_tol=1e-12,
+        abs_tol=1e-12,
     ):
         raise ManifestError("totals.value_destroyed does not match the rows")
     if _as_int(totals.get("payout_bps"), "totals.payout_bps") != BPS_TOTAL:

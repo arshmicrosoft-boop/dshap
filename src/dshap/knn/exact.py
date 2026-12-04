@@ -71,6 +71,9 @@ class KNNShapleyResult:
     branch: Literal["recurrence", "additive"]
     """``additive`` when ``N < K`` and the closed form applies."""
 
+    nu_full: float
+    """Mean utility of the full training set over the queries; ``nu(())`` is 0."""
+
 
 def _as_2d(array: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
     value = np.asarray(array)
@@ -78,6 +81,8 @@ def _as_2d(array: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
         raise KNNShapleyError(f"{name} must be 2-D (rows x features), got shape {value.shape}")
     if value.shape[1] < 1:
         raise KNNShapleyError(f"{name} must have at least one feature")
+    if not np.all(np.isfinite(value)):
+        raise KNNShapleyError(f"{name} contains non-finite values")
     return value
 
 
@@ -93,6 +98,10 @@ def knn_ratio_vector(n: int, k: int) -> npt.NDArray[np.float64]:
 
     Index ``p`` of the result corresponds to sorted position ``i = p + 1``.
     """
+    if n < 0:
+        raise KNNShapleyError(f"n must be non-negative, got {n}")
+    if k < 1:
+        raise KNNShapleyError(f"k must be >= 1, got {k}")
     if n < 2:
         return np.empty(0, dtype=np.float64)
     positions = np.arange(1, n, dtype=np.float64)
@@ -186,6 +195,8 @@ def knn_shapley(
         raise KNNShapleyError("train and query sets must be non-empty")
     if k < 1:
         raise KNNShapleyError(f"k must be >= 1, got {k}")
+    if precision not in ("float32", "float64"):
+        raise KNNShapleyError(f"precision must be 'float32' or 'float64', got {precision!r}")
 
     if max_queries is not None and max_queries < m:
         if max_queries < 1:
@@ -210,6 +221,7 @@ def knn_shapley(
             query_batch_size=m,
             estimated_peak_bytes=int(n * 8),
             branch="additive",
+            nu_full=float(phi.sum()),
         )
 
     batch = _resolve_batch_size(
@@ -223,6 +235,7 @@ def knn_shapley(
     x_norm = np.einsum("ij,ij->i", x, x)
 
     phi_sum = np.zeros(n, dtype=np.float64)
+    full_total = 0.0
     for start in range(0, m, batch):
         stop = min(start + batch, m)
         q = q_all[start:stop]
@@ -239,6 +252,8 @@ def knn_shapley(
         del distance, order
 
         indicators = (y[order32] == y_batch[None, :]).astype(np.float64)
+        # The full coalition uses the K nearest neighbours for every query.
+        full_total += float(indicators[:k].sum() / k)
         base = indicators[-1] / n
 
         difference = indicators[:-1] - indicators[1:]
@@ -265,4 +280,5 @@ def knn_shapley(
         query_batch_size=batch,
         estimated_peak_bytes=int(n * batch * (dtype.itemsize + _BYTES_PER_CELL)),
         branch="recurrence",
+        nu_full=full_total / m,
     )

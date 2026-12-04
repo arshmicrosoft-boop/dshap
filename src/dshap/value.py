@@ -59,7 +59,8 @@ def subset_key(subset: Indices) -> bytes:
 class DictCache:
     """In-process :class:`ValueCache`.
 
-    The sqlite-backed cache that survives process restarts lands in Phase 3.
+    Process-local and cheap; :class:`dshap.cache.SqliteValueCache` is the durable
+    variant that survives restarts.
     """
 
     __slots__ = ("_values", "hits", "misses")

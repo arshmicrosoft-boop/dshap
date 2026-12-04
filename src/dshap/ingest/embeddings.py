@@ -88,6 +88,12 @@ def read_embeddings(vectors_path: str | Path, labels_path: str | Path) -> Embedd
     vectors = np.load(Path(vectors_path), allow_pickle=False)
     if vectors.ndim != 2:
         raise EmbeddingError(f"vectors {vectors_path} must be 2-D, got shape {vectors.shape}")
+    if vectors.shape[0] < 2:
+        raise EmbeddingError(
+            f"vectors {vectors_path} has {vectors.shape[0]} rows; at least 2 are required"
+        )
+    if vectors.shape[1] < 1:
+        raise EmbeddingError(f"vectors {vectors_path} must have at least one feature")
     raw_labels = np.array(_read_labels(Path(labels_path)), dtype=object)
     if raw_labels.shape[0] != vectors.shape[0]:
         raise EmbeddingError(f"{vectors.shape[0]} vectors but {raw_labels.shape[0]} labels")
