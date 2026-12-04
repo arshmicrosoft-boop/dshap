@@ -1,0 +1,8 @@
+[package]
+name = "dshap-zk-claim"
+version = "0.1.0"
+description = "Zero-knowledge anonymous claim circuit for dshap VerifiableDataEscrow"
+
+[dependencies]
+# noir std is available by default in nargo
+# poseidon hash is in std::hash::poseidon

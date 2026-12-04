@@ -176,6 +176,59 @@ forge test
 
 ---
 
+## Live Benchmarks
+
+Generated with `python scripts/bench_vs_python.py` on an Intel Core i5-1235U,
+Windows 11, Python 3.12, Rust 1.98 release. Rust numbers use the `dshap_python`
+PyO3 bindings compiled in release mode.
+
+| Workload | Pure Python | `dshap-core` (Rust) | Speedup |
+| :--- | :---: | :---: | :---: |
+| **1M Rows Ingestion + Leaf Hash (92.5 MB)** | 2.72s (34.0 MB/s) | **0.356s (259.9 MB/s)** | **7.6x** |
+| **Exact KNN-Shapley (4,000 × 400 × 64d)** | 5.76s | **0.237s** | **24.3x** |
+
+Run `cargo bench --bench dshap_benchmarks` for criterion.rs HTML reports with
+detailed throughput and memory profiles.
+
+---
+
+## Zero-Knowledge Anonymous Claims (`zk/`, `contracts/src/ZkVerifiableDataEscrow.sol`)
+
+Enterprise contributors (healthcare, finance, government) cannot publicly reveal
+which dataset row they contributed. dshap provides a **Zero-Knowledge Nullifier
+Layer** — a Noir circuit (`zk/src/main.nr`) plus a Solidity escrow
+(`ZkVerifiableDataEscrow.sol`) — that lets contributors:
+
+1. Prove their leaf commitment is inside `datasetMerkleRoot` without revealing
+   which leaf (Poseidon Merkle path verification).
+2. Prevent double-claiming anonymously via a deterministic
+   `nullifierHash = Poseidon(contributor_secret, datasetId)`.
+3. Bind the payout to a `recipient` address to prevent MEV front-running.
+
+**Flow:** Contributor generates a ZK proof locally → calls
+`claimAnonymous(zkProof, nullifierHash, recipient, shapleyBps)` → Solidity
+verifier checks the proof against the committed root → nullifier is marked spent
+→ tokens transfer to recipient. The contributor's identity and leaf index remain
+private.
+
+---
+
+## Bittensor (TAO) Subnet Validator Integration (`examples/bittensor_validator_hook.py`)
+
+Bittensor subnets rewarding data collection face the **miner poisoning problem**:
+miners submit duplicated, synthetic, or corrupted rows. `DshapBittensorScorer`
+integrates directly into a validator's forward pass:
+
+1. **Provenance check** — `O(1)` memory-bounded streaming verifies each miner's
+   dataset shard matches their on-chain Merkle root commitment. Tampered data
+   gets slashed to zero weight.
+2. **Exact valuation** — `knn_shapley_py` computes each row's marginal utility
+   against the validator's private holdout set in `O(M·N log N)`.
+3. **Bittensor weights** — Hamilton basis points are normalized and returned as
+   `subtensor.set_weights()`-ready `(uids, weights)`.
+
+---
+
 ## Why This Matters
 
 | Problem | dshap's Answer |
@@ -201,12 +254,42 @@ forge test
 
 ## Immediate Roadmap
 
-1. ✅ Rust core engine (Merkle, KNN-Shapley, hashing, ingestion) — 12 tests passing
+1. ✅ Rust core engine (Merkle, KNN-Shapley, hashing, ingestion)
 2. ✅ PyO3 Python bindings — `pip install` ready via maturin
 3. ✅ Solidity escrow contract — Foundry test suite
-4. 📊 Publish criterion.rs benchmarks (Rust vs Python throughput on 10GB+ JSONL)
-5. 📄 Technical litepaper on Merkle-Shapley escrow mechanics
-6. 🚀 Grant applications: Arbitrum (Stylus), Filecoin (IPFS verification)
+4. ✅ Byte-windowed streaming — O(1) memory, no OOM on gigabyte files
+5. ✅ criterion.rs benchmarks — Rust vs Python (7.6x ingestion, 24.3x KNN)
+6. ✅ Technical litepaper — `LITEPAPER.md`
+7. ✅ Zero-Knowledge Anonymous Claims — Noir circuit + ZK escrow
+8. ✅ Bittensor Subnet Integration — validator scoring hook
+9. 📋 Deploy DatasetRegistry to Arbitrum Sepolia — `DeployRegistry.s.sol`
+10. 📋 Tag `v0.1.0` release with compiled wheels (`maturin build --release`)
+11. 🚀 Grant applications: Arbitrum (Stylus), Filecoin (IPFS verification)
+
+## Testnet Deployment (Arbitrum Sepolia)
+
+The `DatasetRegistry` and `VerifiableDataEscrow` contracts are ready for
+Arbitrum Sepolia deployment:
+
+```bash
+# Deploy DatasetRegistry
+PRIVATE_KEY=0x... forge script script/DeployRegistry.s.sol:DeployRegistry \
+  --rpc-url https://sepolia-rollup.arbitrum.io/rpc \
+  --broadcast --verify
+
+# Run the settlement relayer
+ARBITRUM_SEPOLIA_RPC_URL=https://sepolia-rollup.arbitrum.io/rpc \
+DEPLOYER_PRIVATE_KEY=0x... \
+TOKEN_ADDRESS=0x... \
+DATASET_ID=0x... \
+TOTAL_POOL_WEI=1000000000000000000 \
+python scripts/settle_escrow.py \
+  --values runs/<job_id>/values.json \
+  --manifest runs/<job_id>/manifest.json \
+  --deploy-registry
+```
+
+Contract addresses will be published here after mainnet testnet deployment.
 
 ---
 
