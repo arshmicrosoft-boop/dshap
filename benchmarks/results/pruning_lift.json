@@ -1,0 +1,92 @@
+{
+  "baseline_accuracy": 0.974,
+  "config": {
+    "classes": 3,
+    "dim": 8,
+    "k": 10,
+    "n": 2000,
+    "noise": 0.2,
+    "queries": 500,
+    "repeats": 5,
+    "seed": 0
+  },
+  "corrupted_rows": 400,
+  "corrupted_rows_with_negative_phi": 381,
+  "curve": [
+    {
+      "accuracy": 0.974,
+      "lift_vs_random": 0.0,
+      "random_accuracy": 0.974,
+      "removed_pct": 0.0,
+      "rows_kept": 2000
+    },
+    {
+      "accuracy": 0.976,
+      "lift_vs_random": 0.005599999999999938,
+      "random_accuracy": 0.9704,
+      "removed_pct": 5.0,
+      "rows_kept": 1900
+    },
+    {
+      "accuracy": 0.978,
+      "lift_vs_random": 0.006800000000000028,
+      "random_accuracy": 0.9712,
+      "removed_pct": 10.0,
+      "rows_kept": 1800
+    },
+    {
+      "accuracy": 0.98,
+      "lift_vs_random": 0.010399999999999965,
+      "random_accuracy": 0.9696,
+      "removed_pct": 15.0,
+      "rows_kept": 1700
+    },
+    {
+      "accuracy": 0.982,
+      "lift_vs_random": 0.016000000000000014,
+      "random_accuracy": 0.966,
+      "removed_pct": 20.0,
+      "rows_kept": 1600
+    },
+    {
+      "accuracy": 0.98,
+      "lift_vs_random": 0.013600000000000056,
+      "random_accuracy": 0.9663999999999999,
+      "removed_pct": 25.0,
+      "rows_kept": 1500
+    },
+    {
+      "accuracy": 0.982,
+      "lift_vs_random": 0.015600000000000058,
+      "random_accuracy": 0.9663999999999999,
+      "removed_pct": 30.0,
+      "rows_kept": 1400
+    },
+    {
+      "accuracy": 0.98,
+      "lift_vs_random": 0.017199999999999993,
+      "random_accuracy": 0.9628,
+      "removed_pct": 35.0,
+      "rows_kept": 1300
+    },
+    {
+      "accuracy": 0.986,
+      "lift_vs_random": 0.02959999999999996,
+      "random_accuracy": 0.9564,
+      "removed_pct": 40.0,
+      "rows_kept": 1200
+    }
+  ],
+  "negative_shapley": {
+    "accuracy": 0.982,
+    "rows_kept": 1586,
+    "rows_removed": 414,
+    "threshold": 0.0
+  },
+  "platform": {
+    "machine": "AMD64",
+    "numpy": "2.5.5",
+    "python": "3.12.13",
+    "system": "Windows"
+  }
+}
