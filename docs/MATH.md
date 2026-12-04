@@ -172,4 +172,42 @@ reach.
 | TMC | `O(T n) * cost(nu)` | `O(n)` |
 | G-Shapley | `O(T n) * cost(step + score)` | `O(n)` |
 | KNN exact | `O(M N log N)` | `O(N B)` for query batch `B` |
-| KNN MC | `O(T n)` value evaluations, each `O(|S| M)` | `O(N M)` for the match matrix |
+| KNN MC | `O(T n)` value evaluations, each `O(\|S\| M)` | `O(N M)` for the match matrix |
+
+## 7. Acting on the values: pruning
+
+Pruning is **not another estimator**. It is a deterministic post-processing step
+over a completed values table. The Shapley vector `φ` is unchanged; pruning only
+selects a subset of rows and records why.
+
+Given a values table with `n` rows, exactly one policy is chosen:
+
+| Policy | Keep condition | Removed count |
+|---|---|---|
+| `negative` | `φ_i ≥ 0` | data-dependent |
+| `bottom-pct` | not among the lowest `ceil(n · p / 100)` values | exactly `ceil(n · p / 100)` |
+| `threshold` | `φ_i ≥ τ` | data-dependent |
+
+For `bottom-pct`, rows are ordered by `(φ_i, row_id)` ascending and the first
+`ceil(n · p / 100)` are removed. The `row_id` tie-break is what makes the result
+independent of dictionary or filesystem order. The implementation also clamps
+the count to `[1, n − 1]`: a request can never silently keep every row, and it
+can never produce an empty dataset.
+
+The report records the effective threshold and two quantities:
+
+```
+value_removed   = Σ_{i removed} φ_i
+value_recovered = Σ_{i removed} max(−φ_i, 0)
+```
+
+`value_removed` is signed; `value_recovered` is the non-negative contribution the
+removed rows were suppressing. Neither quantity is a retrained accuracy claim.
+The empirical accuracy claim is a separate experiment
+(`benchmarks/pruning_lift.py`), and it is reported only for the dataset and seed
+it actually ran on.
+
+Pruning operates on the **valued rows** (the training split). Validation rows
+were never scored, so they are not emitted in the filtered dataset. Joining a
+filtered training file back to an original dataset must therefore use `row_id`
+provenance, not positional alignment.

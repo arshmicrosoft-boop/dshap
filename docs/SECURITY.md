@@ -78,6 +78,30 @@ verification; the manifest is not trusted because it was produced locally. Reuse
 and proof endpoints verify the manifest before serving it, so a modified artifact
 cannot be laundered through a stale job row.
 
+### 9. Pruning write boundary
+
+Pruning is the one operation that writes a derivative dataset. It is constrained
+on both sides:
+
+- **Inputs.** A prune request names a completed job, and the API re-verifies that
+  job's manifest before reading `values.json`. The original data path in the
+  stored spec is re-checked for containment in the data root, and pruning only
+  reads from it.
+- **Policy.** Exactly one of `negative`, `bottom-pct`, or `threshold` is
+  accepted; unknown fields and unknown policies are rejected with 400. The drop
+  count for `bottom-pct` is clamped to `[1, n − 1]`, so a request cannot erase the
+  dataset.
+- **Outputs.** Every file is written under `DSHAP_HOME/runs/<job_id>/pruned/`.
+  No caller-supplied output path is honoured by the API. The CLI writes to
+  explicit user paths because it runs with the user's own filesystem authority.
+- **No new code path.** Pruning never loads a model, never imports user code, and
+  never retrains. It reads a values table, computes a keep mask, and copies rows.
+
+The `pruned/report.json` file is canonical and derived from the original values
+file, so a third party can recompute the same mask. It is not covered by the
+original Merkle manifest; if a payout depends on a pruned set, rebuild a manifest
+over the filtered `values.json` rather than treating the report as a signature.
+
 ## Out of scope for v1
 
 Multi-tenant identity, per-user quotas, TLS termination, audit logging, running
