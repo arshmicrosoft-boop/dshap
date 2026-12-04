@@ -4,7 +4,7 @@
 
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
-![Tests](https://img.shields.io/badge/tests-143%20passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-165%20passing-2ea44f)
 ![Typing](https://img.shields.io/badge/mypy-strict-4B8BBE)
 ![Status](https://img.shields.io/badge/status-alpha-orange)
 
@@ -469,6 +469,12 @@ checked against the generic permutation engine on the same utility for
 different batch sizes. In the validated range the observed error is `0.0` at the
 test tolerance.
 
+**Diagnostics.** KNN reports the measured full-coalition utility
+`ν(D) = mean_q (1/K) Σ_{k≤K} 1[y_{α_k} = y_q]` (the `nu_full` field), not an
+assumed endpoint. The efficiency residual is then `|Σφ − ν(D)|`, and `ν(∅) = 0`
+is stated rather than inferred. This matters because an earlier version reported
+a hardcoded residual of `0.0`, which was a claim, not a measurement.
+
 **Monte Carlo fallback.** `dshap.knn.mc` builds the same utility as a plain
 `ValueFunction` and runs the generic permutation sampler on it. It is not a
 speed-up — the recurrence is already `O(N log N)` per query — it is an
@@ -506,8 +512,12 @@ record: int64 k | int64 n | int64 truncated | int64 prefix_len | n × float64
 ```
 
 A short trailing record is discarded on load — exactly what a killed process
-leaves behind. The record size is fixed, so a torn write cannot be mistaken for
-a valid one.
+leaves behind — and the file is truncated to the last complete record before the
+next append. Truncating matters: appending after a partial tail would misalign
+every later record and the next load would silently decode garbage as marginals.
+Malformed headers (negative permutation index, duplicate index, or a
+`prefix_len` outside `[0, n]`) are rejected rather than trusted. The record size
+is fixed, so a torn write cannot be mistaken for a valid one.
 
 **KNN caveat.** KNN batching changes floating-point summation order. A fixed
 batch size is part of the run configuration and repeated runs are bit-identical;
@@ -530,9 +540,11 @@ cache_key(S)    = SHA256(namespace_digest || subset_key(S))
 ```
 
 `config` includes the estimator, input file SHA-256 digests, label and feature
-columns, model and `alpha`, validation fraction, and seed. It deliberately
-**excludes `n_permutations`**, because the value of a coalition does not depend
-on how many orderings will eventually be sampled.
+columns, model and `alpha`, validation fraction, and seed. For KNN it also folds
+in `k` and `max_queries`, because both change the game; those fields are `None`
+for tabular estimators, so a tabular cache is not fragmented by irrelevant
+parameters. It deliberately **excludes `n_permutations`**, because the value of a
+coalition does not depend on how many orderings will eventually be sampled.
 
 The SQLite store uses WAL mode and batched commits (`commit_every=256`), because
 an fsync per coalition would dominate runtime. A shared cache is only used with
@@ -612,9 +624,16 @@ payout differs from its exact quota by less than one basis point. If
 `Σφ' = 0`, the builder fails; it never invents an equal split.
 
 **What a manifest proves.** Internal consistency: this body, these row hashes,
-this payout split, this policy. It does **not** prove that a row hash corresponds
-to the dataset a buyer intended. That check requires the source file and is done
-by recomputing row hashes from it.
+this payout split, this policy. Verification recomputes the self-hash, the Merkle
+root, the integer apportionment, and the `phi_sum` / `value_destroyed` totals with
+`rel_tol=1e-12, abs_tol=1e-12` — NumPy's default tolerance is far too loose for a
+settlement artifact. It does **not** prove that a row hash corresponds to the
+dataset a buyer intended. That check requires the source file and is done by
+recomputing row hashes from it.
+
+**Verification is not optional.** Reusing a completed job and serving an inclusion
+proof both call `verify_manifest` before trusting the artifacts. A job row that
+says `completed` is not evidence that the bytes on disk are intact.
 
 ### 2.12 The models
 
@@ -633,8 +652,11 @@ W = argmin_W ‖X̃W − Y‖² + α‖W_{1:d}‖²
 
 Predictions are `argmax([Q, 1] W)`. The implementation uses `lstsq` on the Gram
 system so a rank-deficient coalition (for example, one constant feature) still
-has a defined answer. Determinism is structural: there is no randomness in the
-fit.
+has a defined answer. A class absent from the coalition has a zero target column
+and therefore a zero score, and zero can beat genuinely negative scores for a
+present class; absent classes are masked to `−∞` so the model never predicts a
+label it has not seen. Labels outside `[0, n_classes)` are rejected. Determinism
+is structural: there is no randomness in the fit.
 
 *Honest numerical note:* solving the normal equations squares the condition
 number. For the small feature dimensions this engine targets, that is
@@ -651,14 +673,15 @@ model.
 
 ### 2.13 Ingestion and splits
 
-**CSV.** Numeric feature columns plus one label column. Non-numeric feature
-values are rejected with a line number; there is no imputation, because filling a
-missing value silently would change the game being valued. Row ids are
-`row-000000` style; labels are encoded in sorted unique order.
+**CSV.** Numeric feature columns plus one label column. Non-numeric values,
+non-finite values (`nan`, `inf`, `-inf`), missing fields, extra fields, and
+duplicate column names are rejected with a line number; there is no imputation,
+because filling a missing value silently would change the game being valued. Row
+ids are `row-000000` style; labels are encoded in sorted unique order.
 
-**Embeddings.** A `.npy` matrix of shape `(n, d)` and labels from `.npy` or a
-text file. Non-finite values are rejected. Row ids are stable and content hashes
-are defined as above.
+**Embeddings.** A `.npy` matrix of shape `(n, d)` with at least two rows and one
+feature, and labels from `.npy` or a text file. Non-finite values are rejected.
+Row ids are stable and content hashes are defined as above.
 
 **Split.** With `n` rows and validation fraction `f`:
 
@@ -685,11 +708,17 @@ measurements.
 **Tabular:**
 
 ```
-bytes ≈ 2 · n_rows · dim · 8          # both splits, float64
-      + dim² · 8                       # ridge Gram matrix
-      + n_classes · dim · 8            # one-hot / score block
-      + 16 MiB                         # working margin
+bytes ≈ (3 + 2 · workers) · n_rows · dim · 8   # parent frame + per-worker splits
+      + (dim + 1)² · 8                          # ridge Gram system
+      + n_train · (dim + 1) · 8                 # design matrix
+      + n_train · n_classes · 8                 # one-hot targets
+      + n_queries · n_classes · 8               # score block
+      + 16 MiB                                  # working margin
 ```
+
+`workers` is `1` for exact/tabular and the configured worker count for TMC, so a
+12-worker job is not admitted under a single-worker estimate. `n_classes` is the
+number of distinct labels in the input, not a constant.
 
 **KNN:**
 
@@ -1105,11 +1134,11 @@ experiment. Run the benchmark on the machine you care about.
 | `test_ingest.py` | Record hashing, splits, malformed CSV/embeddings |
 | `test_models.py` | Whitelist, determinism, empty coalition, accuracy |
 | `test_manifest.py` | Canonical bytes, Merkle proofs, payouts, tamper detection |
-| `test_jobs.py` | Idempotency, admission, retry, artifacts, worker invariance |
-| `test_api.py` | Auth, containment, 413, 400, 404, idempotency |
+| `test_jobs.py` | Idempotency, admission, reuse verification, artifacts, worker invariance |
+| `test_api.py` | Auth, containment, body limit (413), 400, 404, proof verification |
 | `test_cli.py` | End-to-end commands and non-zero exits |
 
-**143 tests** pass locally. CI runs the same suite on Ubuntu and Windows with
+**165 tests** pass locally. CI runs the same suite on Ubuntu and Windows with
 Python 3.11 and 3.12.
 
 ```bash
@@ -1147,7 +1176,7 @@ and the invariants are tested; it does not mean a 1.0 SLA.
 
 | Area | Status | Evidence | Remaining before 1.0 |
 |---|---|---|---|
-| Correctness | Strong | Oracle, axioms, 143 tests | External parity run |
+| Correctness | Strong | Oracle, axioms, 165 tests | External parity run |
 | Determinism | Strong | Worker/resume bit-identity tests | Soak test across platforms |
 | API safety | Strong | Auth, containment, admission tests | TLS/multi-tenant design |
 | Data safety | Strong | Atomic writes, canonical hashes | Fuzzing of parsers |
@@ -1295,7 +1324,7 @@ src/dshap/
   api.py            # FastAPI transport
   estimator.py      # intervals, rank correlation, stability
 
-tests/              # 143 tests, oracle-backed
+tests/              # 165 tests, oracle-backed
 docs/               # MATH, ARCHITECTURE, SECURITY, MANIFEST, PRIOR_ART
 examples/           # noise detection, text embeddings
 benchmarks/         # KNN benchmark + measured JSON

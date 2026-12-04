@@ -57,9 +57,11 @@ would stop covering it, and determinism is a contract, not a feature.
 2. `JobSpec.config_hash()` folds in the resolved absolute input paths and the
    SHA-256 of every input file. Identical content produces the same job id;
    editing a file produces a new one.
-3. `run_job` inserts the job into `jobs.db`. A completed identical job is loaded
-   from disk and returned with `reused=True`; a failed job is retried; a
-   `running` row left by a crash is reclaimed.
+3. `run_job` inserts the job into `jobs.db` with `INSERT OR IGNORE`, so two
+   concurrent submissions of the same request cannot create two rows. A completed
+   identical job is loaded from disk, re-verified, and returned with
+   `reused=True`; a failed job is retried; a `running` row left by a crash is
+   reclaimed atomically (`UPDATE ... WHERE status != 'completed'`).
 4. `execute` reads and splits the data, checks admission, runs the estimator,
    then writes `spec.json`, `values.json` and `manifest.json` under
    `runs/<job_id>/`.
@@ -113,8 +115,23 @@ only under `--data-root` and writes only under `DSHAP_HOME`.
   of magnitude, not the eighth decimal), with `float64` available.
 - Manifest floats use `format(x, ".17g")` and normalise negative zero, so the
   committed bytes are stable.
+- Manifest verification compares totals with `rel_tol=1e-12, abs_tol=1e-12`.
+  NumPy's default `isclose` tolerance is loose enough to accept a materially
+  altered settlement.
 - Tolerances are stated per test as absolute values. `pytest.approx` defaults are
   banned because they are relative and hide small-value errors badly.
+
+## Crash safety
+
+The checkpoint log is append-only and fixed-size. On load, a short trailing
+record (a killed process mid-write) is discarded **and truncated from the file**
+before any new append. Without the truncation, the next append would start
+mid-record and every later record would decode as garbage. Negative indices,
+duplicate indices, and out-of-range prefix lengths are rejected on load rather
+than trusted.
+
+Reused jobs and inclusion proofs call `verify_manifest` before using artifacts.
+A `completed` row is a claim; the self-hash and Merkle root are the evidence.
 
 ## Failure policy
 
