@@ -1,10 +1,10 @@
 """Permutation scanning: the primitive underneath every Monte Carlo estimator.
 
 Shapley values can be written as the average marginal contribution of a player
-over uniformly random orderings of the dataset. One pass over one ordering costs
-``n + 1`` value-function evaluations and yields one unbiased sample of every
-player's marginal. This module owns that pass, plus the truncation rules that
-make it affordable.
+over uniformly random orderings of the dataset. One untruncated pass over one
+ordering costs up to ``n + 1`` value-function evaluations and yields one unbiased
+sample of every player's marginal. This module owns that pass, plus the truncation
+rules that make it affordable.
 """
 
 from __future__ import annotations
@@ -30,8 +30,11 @@ class Truncation:
         kind: ``"none"`` scans every point. ``"performance"`` stops once the
             running score is within ``eps`` of the full-dataset score
             (Ghorbani & Zou, Algorithm 1); the remaining points are credited
-            zero, which biases their value downward. ``"marginal"`` stops after
-            ``patience`` consecutive marginals below ``eps``.
+            zero. That changes the estimand: the aggregate loses at most ``eps``
+            per permutation, but individual values can move either way, since a
+            credited zero may be above or below a player's true marginal.
+            ``"marginal"`` stops after ``patience`` consecutive marginals below
+            ``eps`` and has no efficiency bound.
         eps: Tolerance for the chosen policy.
         patience: Consecutive low marginals required by ``"marginal"``.
     """

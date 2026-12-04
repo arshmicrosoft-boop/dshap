@@ -25,12 +25,15 @@ def payload_for(csv_path, **overrides):
     return payload
 
 
-def make_client(tmp_path, *, data_root=None, max_memory_bytes=None, token=TOKEN):
+def make_client(
+    tmp_path, *, data_root=None, max_memory_bytes=None, token=TOKEN, max_body_bytes=1_048_576
+):
     app = create_app(
         home=tmp_path / "state",
         data_root=data_root or (tmp_path / "inputs"),
         token=token,
         max_memory_bytes=max_memory_bytes,
+        max_body_bytes=max_body_bytes,
     )
     return TestClient(app)
 
@@ -78,6 +81,33 @@ def test_identical_submission_returns_the_same_job(make_csv, tmp_path):
     second = client.post("/v1/jobs", json=payload_for(csv_path), headers=HEADERS).json()
     assert first["job_id"] == second["job_id"]
     assert second["reused"] is True
+
+
+def test_proof_endpoint_rejects_a_tampered_manifest(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    csv_path = make_csv(name="inputs/data.csv", n=12)
+    client = make_client(tmp_path, data_root=data_root)
+    summary = client.post("/v1/jobs", json=payload_for(csv_path), headers=HEADERS).json()
+    job_id = summary["job_id"]
+
+    manifest_path = tmp_path / "state" / "runs" / job_id / "manifest.json"
+    manifest_path.write_text(
+        manifest_path.read_text(encoding="utf-8").replace('"phi":', '"phi": 1', 1),
+        encoding="utf-8",
+    )
+    response = client.get(f"/v1/jobs/{job_id}/proof/row-000000", headers=HEADERS)
+    assert response.status_code == 404
+
+
+def test_oversized_request_body_is_rejected_before_parsing(tmp_path):
+    client = make_client(tmp_path, max_body_bytes=1_024)
+    response = client.post(
+        "/v1/jobs",
+        content=b"{" + b" " * 2_000 + b"}",
+        headers={**HEADERS, "Content-Type": "application/json"},
+    )
+    assert response.status_code == 413
 
 
 def test_paths_outside_the_data_root_are_refused(make_csv, tmp_path):

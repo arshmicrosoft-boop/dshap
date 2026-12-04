@@ -135,6 +135,21 @@ def test_rehashed_manifest_with_wrong_payout_is_still_rejected():
         verify_manifest(manifest)
 
 
+def test_rehashed_manifest_with_slightly_wrong_totals_is_rejected():
+    manifest = build_manifest(table_for([1.0, 2.0]))
+    manifest["totals"]["phi_sum"] += 1e-6
+    body = dict(manifest)
+    body.pop("self_sha256")
+    manifest["self_sha256"] = hashlib.sha256(canonical_bytes(body)).hexdigest()
+    with pytest.raises(ManifestError, match="phi_sum"):
+        verify_manifest(manifest)
+
+
+def test_apportionment_rejects_non_string_row_ids():
+    with pytest.raises(ManifestError, match="strings"):
+        apportion_bps([1.0, 1.0], [0, 1])  # type: ignore[list-item]
+
+
 def test_proof_for_row_finds_a_later_row():
     table = table_for([1.0, 2.0, 3.0, 4.0])
     manifest = build_manifest(table)

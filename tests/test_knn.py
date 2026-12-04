@@ -58,6 +58,7 @@ def test_additive_branch_when_fewer_rows_than_k():
     expected = np.array([np.mean(y[i] == yq) for i in range(n)]) / k
     np.testing.assert_allclose(result.phi, expected, atol=ATOL)
     np.testing.assert_allclose(result.phi, brute_force_knn_shapley(x, y, xq, yq, k), atol=ATOL)
+    assert result.nu_full == pytest.approx(float(result.phi.sum()), abs=ATOL)
 
 
 def test_recurrence_branch_when_rows_exceed_k():
@@ -79,6 +80,8 @@ def test_per_query_efficiency():
     expected = total / len(yq)
 
     assert abs(float(result.phi.sum()) - expected) < ATOL
+    assert result.nu_full == pytest.approx(expected, abs=ATOL)
+    assert abs(float(result.phi.sum()) - result.nu_full) < ATOL
 
 
 def test_batching_changes_only_summation_order():
@@ -145,6 +148,12 @@ def test_mc_adapter_smoke_and_determinism():
         lambda: knn_shapley(np.zeros((3, 2)), [0, 1, 0], np.zeros((2, 3)), [0, 1]),
         lambda: knn_shapley(np.zeros((3, 2)), [0, 1, 0], np.zeros((2, 2)), [0, 1], k=0),
         lambda: knn_shapley(np.zeros((0, 2)), [], np.zeros((2, 2)), [0, 1]),
+        lambda: knn_shapley(
+            np.zeros((3, 2)), [0, 1, 0], np.zeros((2, 2)), [0, 1], precision="half"
+        ),
+        lambda: knn_shapley(
+            np.array([[np.nan, 0.0], [1.0, 1.0]]), [0, 1], np.zeros((2, 2)), [0, 1]
+        ),
     ],
 )
 def test_malformed_inputs_are_rejected(call):

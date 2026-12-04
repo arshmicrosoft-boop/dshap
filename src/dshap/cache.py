@@ -52,7 +52,7 @@ class SqliteValueCache:
         self.misses = 0
         self._dirty = 0
         self._commit_every = max(1, commit_every)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @property
     def path(self) -> Path:
@@ -64,14 +64,15 @@ class SqliteValueCache:
 
     def get(self, key: bytes, /) -> float | None:
         """Return the cached value for ``key``, or ``None``."""
-        row = self._conn.execute(
-            "SELECT value FROM coalition_values WHERE hash = ?", (self._key(key),)
-        ).fetchone()
-        if row is None:
-            self.misses += 1
-            return None
-        self.hits += 1
-        return float(row[0])
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM coalition_values WHERE hash = ?", (self._key(key),)
+            ).fetchone()
+            if row is None:
+                self.misses += 1
+                return None
+            self.hits += 1
+            return float(row[0])
 
     def put(self, key: bytes, value: float, /) -> None:
         """Store ``value`` under ``key``."""
@@ -94,8 +95,9 @@ class SqliteValueCache:
 
     def close(self) -> None:
         """Commit and close the database."""
-        self.flush()
-        self._conn.close()
+        with self._lock:
+            self.flush()
+            self._conn.close()
 
     def __enter__(self) -> SqliteValueCache:
         return self
@@ -104,9 +106,16 @@ class SqliteValueCache:
         self.close()
 
     def __len__(self) -> int:
-        """Number of cached coalitions in this namespace."""
-        row = self._conn.execute("SELECT COUNT(*) FROM coalition_values").fetchone()
-        return int(row[0]) if row is not None else 0
+        """Number of cached coalitions in the database, across all namespaces.
+
+        The namespace is folded into each row's hash, so rows from different
+        namespaces share one table and cannot be counted separately without
+        storing the namespace alongside them. This is a size diagnostic, not a
+        per-namespace statistic.
+        """
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) FROM coalition_values").fetchone()
+            return int(row[0]) if row is not None else 0
 
     def stats(self) -> dict[str, float]:
         """Return cache counters, including the hit rate."""

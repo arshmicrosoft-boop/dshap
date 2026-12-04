@@ -99,9 +99,13 @@ def read_csv(
         if reader.fieldnames is None:
             raise IngestError(f"{source} has no header row")
         headers = list(reader.fieldnames)
+        if len(set(headers)) != len(headers):
+            raise IngestError(f"{source} has duplicate column names: {headers}")
         if label_column not in headers:
             raise IngestError(f"label column {label_column!r} not in {headers}")
 
+        if feature_columns is not None and not feature_columns:
+            raise IngestError("feature_columns must not be empty")
         features_used = feature_columns or [name for name in headers if name != label_column]
         if label_column in features_used:
             raise IngestError("the label column cannot also be a feature")
@@ -115,10 +119,27 @@ def read_csv(
         raw_labels: list[str] = []
         hashes: list[str] = []
         for line_number, record in enumerate(reader, start=2):
-            try:
-                rows.append([float(record[name]) for name in features_used])
-            except (TypeError, ValueError) as exc:
-                raise IngestError(f"{source}:{line_number}: non-numeric feature value") from exc
+            if record.get(None) is not None:
+                raise IngestError(f"{source}:{line_number}: too many fields in row")
+            missing_values = [name for name in headers if record.get(name) is None]
+            if missing_values:
+                raise IngestError(
+                    f"{source}:{line_number}: missing value for {missing_values[0]!r}"
+                )
+            values: list[float] = []
+            for name in features_used:
+                try:
+                    value = float(record[name])
+                except (TypeError, ValueError) as exc:
+                    raise IngestError(
+                        f"{source}:{line_number}: non-numeric feature value for {name!r}"
+                    ) from exc
+                if not np.isfinite(value):
+                    raise IngestError(
+                        f"{source}:{line_number}: non-finite feature value for {name!r}"
+                    )
+                values.append(value)
+            rows.append(values)
             raw_labels.append(str(record[label_column]))
             hashes.append(record_sha256({name: str(record[name]) for name in headers}))
 

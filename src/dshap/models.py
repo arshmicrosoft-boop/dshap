@@ -79,7 +79,17 @@ def _ridge_scores(
     # example, one constant feature) still produces a defined answer.
     coefficients, *_ = np.linalg.lstsq(gram, design.T @ targets, rcond=None)
     query_design = np.column_stack((queries, np.ones(queries.shape[0], dtype=np.float64)))
-    return query_design @ coefficients
+    scores = query_design @ coefficients
+    # A class absent from the coalition has a zero target column and therefore a
+    # zero score. Zero can beat genuinely negative scores for present classes, so
+    # mask absent classes explicitly: a model must not predict a label it has
+    # never seen. ``centroid`` gets the same behaviour from its +inf centroids.
+    present = np.unique(labels)
+    if present.size < n_classes:
+        absent = np.ones(n_classes, dtype=bool)
+        absent[present] = False
+        scores[:, absent] = -np.inf
+    return scores
 
 
 def _centroid_scores(
@@ -138,6 +148,8 @@ def predict(
         raise ModelError("cannot fit a model on an empty coalition")
     if n_classes < 1:
         raise ModelError(f"n_classes must be positive, got {n_classes}")
+    if int(np.min(y)) < 0 or int(np.max(y)) >= n_classes:
+        raise ModelError(f"labels must be in [0, {n_classes})")
 
     if spec.kind == "ridge":
         scores = _ridge_scores(x, y, q, spec, n_classes)
