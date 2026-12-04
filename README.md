@@ -170,8 +170,8 @@ with two non-negotiable contract rules:
 For tabular data:
 
 $$
-\nu(S) = \operatorname{accuracy}\left(
-  \operatorname{fit}(X_S, y_S),\thinspace X_{\mathrm{val}},\thinspace y_{\mathrm{val}}
+\nu(S) = \mathrm{accuracy}\left(
+  \mathrm{fit}(X_S, y_S),\thinspace X_{\mathrm{val}},\thinspace y_{\mathrm{val}}
 \right)
 $$
 
@@ -281,7 +281,7 @@ The axioms are tested directly, not inferred from the implementation:
    $w(\lvert S\rvert)\thinspace\bigl(\nu(S \cup \lbrace i\rbrace) - \nu(S)\bigr)$ over masks
    without bit $i$.
 5. Report
-   $\text{efficiency_residual} = \lvert\sum_i \varphi_i - (\nu(D) - \nu(\emptyset))\rvert$.
+   `efficiency_residual` $= \lvert\sum_i \varphi_i - (\nu(D) - \nu(\emptyset))\rvert$.
 
 Cost:
 
