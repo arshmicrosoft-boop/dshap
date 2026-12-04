@@ -141,7 +141,7 @@ Notation:
 
 | Symbol | Meaning |
 |---|---|
-| $D = \{0,\dots,n-1\}$ | The dataset, viewed as a set of players. |
+| $D = \lbrace 0,\dots,n-1\rbrace$ | The dataset, viewed as a set of players. |
 | $\nu(S)$ (`nu` in code) | Value of coalition $S \subseteq D$. |
 | $\varphi_i$ (`phi` in code) | Shapley value of player $i$. |
 | $\pi$ | A uniformly random ordering of $D$. |
@@ -170,8 +170,8 @@ with two non-negotiable contract rules:
 For tabular data:
 
 $$
-\nu(S) = \operatorname{accuracy}\!\left(
-  \operatorname{fit}(X_S, y_S),\, X_{\mathrm{val}},\, y_{\mathrm{val}}
+\nu(S) = \operatorname{accuracy}\left(
+  \operatorname{fit}(X_S, y_S),\thinspace X_{\mathrm{val}},\thinspace y_{\mathrm{val}}
 \right)
 $$
 
@@ -181,7 +181,7 @@ $$
 \nu(S)
 = \frac{1}{M} \sum_{q=1}^{M} \frac{1}{K}
   \sum_{k=1}^{\min(K,\lvert S\rvert)}
-  \mathbf{1}\!\left[\, y_{\alpha_k(S,q)} = y_q \,\right]
+  \mathbf{1}\left[\thinspace y_{\alpha_k(S,q)} = y_q \thinspace\right]
 $$
 
 where `α_k(S, q)` is the `k`-th nearest training point to query `q` among the
@@ -200,25 +200,25 @@ contribution over all coalitions that do not contain it:
 
 $$
 \varphi_i
-= \sum_{S \subseteq D \setminus \{i\}}
-  \frac{\lvert S\rvert!\,(n-\lvert S\rvert-1)!}{n!}
-  \Bigl(\nu(S \cup \{i\}) - \nu(S)\Bigr)
+= \sum_{S \subseteq D \setminus \lbrace i\rbrace}
+  \frac{\lvert S\rvert!\thinspace(n-\lvert S\rvert-1)!}{n!}
+  \Bigl(\nu(S \cup \lbrace i\rbrace) - \nu(S)\Bigr)
 $$
 
 **Binomial form.** The same expression, written with a binomial coefficient:
 
 $$
 \varphi_i
-= \frac{1}{n} \sum_{S \subseteq D \setminus \{i\}}
-  \frac{\nu(S \cup \{i\}) - \nu(S)}
+= \frac{1}{n} \sum_{S \subseteq D \setminus \lbrace i\rbrace}
+  \frac{\nu(S \cup \lbrace i\rbrace) - \nu(S)}
        {\binom{n-1}{\lvert S\rvert}}
 $$
 
 The equivalence is the identity
 
 $$
-\frac{\lvert S\rvert!\,(n-\lvert S\rvert-1)!}{n!}
-= \frac{1}{n\,\binom{n-1}{\lvert S\rvert}}
+\frac{\lvert S\rvert!\thinspace(n-\lvert S\rvert-1)!}{n!}
+= \frac{1}{n\thinspace\binom{n-1}{\lvert S\rvert}}
 $$
 
 **Permutation form.** Average the marginal contribution of `i` over uniformly
@@ -226,8 +226,8 @@ random orderings:
 
 $$
 \varphi_i
-= \mathbb{E}_{\pi}\!\left[
-  \nu(P_\pi(i) \cup \{i\}) - \nu(P_\pi(i))
+= \mathbb{E}_{\pi}\left[
+  \nu(P_\pi(i) \cup \lbrace i\rbrace) - \nu(P_\pi(i))
 \right]
 $$
 
@@ -236,7 +236,7 @@ $$
 before `i`” has probability
 
 $$
-\frac{s!\,(n-s-1)!}{n!}
+\frac{s!\thinspace(n-s-1)!}{n!}
 $$
 
 because the `s` members of `S` can be arranged in `s!` ways, the `n − s − 1`
@@ -254,8 +254,8 @@ for small `n`. Two formulas, one answer, or the test fails.
 | Axiom | Formal statement | Consequence |
 |---|---|---|
 | **Efficiency** | $\sum_i \varphi_i = \nu(D) - \nu(\emptyset)$ | The whole value is distributed; nothing is created or destroyed. |
-| **Symmetry** | If $\nu(S \cup \{i\}) = \nu(S \cup \{j\})$ for every $S \subseteq D \setminus \{i,j\}$, then $\varphi_i = \varphi_j$. | Interchangeable rows get equal prices. |
-| **Null player** | If $\nu(S \cup \{i\}) = \nu(S)$ for every $S$, then $\varphi_i = 0$. | A row that never changes the score is worthless, not “approximately worthless”. |
+| **Symmetry** | If $\nu(S \cup \lbrace i\rbrace) = \nu(S \cup \lbrace j\rbrace)$ for every $S \subseteq D \setminus \lbrace i,j\rbrace$, then $\varphi_i = \varphi_j$. | Interchangeable rows get equal prices. |
+| **Null player** | If $\nu(S \cup \lbrace i\rbrace) = \nu(S)$ for every $S$, then $\varphi_i = 0$. | A row that never changes the score is worthless, not “approximately worthless”. |
 | **Additivity** | $\varphi(\nu + \mu) = \varphi(\nu) + \varphi(\mu)$ | Valuing two games and adding is the same as valuing their sum. |
 
 Shapley (1953) proved that these four axioms **uniquely** determine `φ`. That is
@@ -276,12 +276,12 @@ The axioms are tested directly, not inferred from the implementation:
 
 1. Evaluate `ν` for every mask. `ν(∅)` is mask `0`; `ν(D)` is mask `2^n − 1`.
 2. Precompute the coalition size of every mask.
-3. Precompute the weight $w(s) = \frac{s!\,(n-1-s)!}{n!}$ for each size $s < n$.
+3. Precompute the weight $w(s) = \frac{s!\thinspace(n-1-s)!}{n!}$ for each size $s < n$.
 4. For each player $i$, sum
-   $w(\lvert S\rvert)\,\bigl(\nu(S \cup \{i\}) - \nu(S)\bigr)$ over masks
+   $w(\lvert S\rvert)\thinspace\bigl(\nu(S \cup \lbrace i\rbrace) - \nu(S)\bigr)$ over masks
    without bit $i$.
 5. Report
-   $\mathrm{efficiency\_residual} = \lvert\sum_i \varphi_i - (\nu(D) - \nu(\emptyset))\rvert$.
+   $\text{efficiency_residual} = \lvert\sum_i \varphi_i - (\nu(D) - \nu(\emptyset))\rvert$.
 
 Cost:
 
@@ -303,7 +303,7 @@ Algorithm 1 of Ghorbani & Zou (2019).
 **One permutation.** Draw `π` uniformly. Walk the ordering and define
 
 $$
-X_i(\pi) = \nu(P_\pi(i) \cup \{i\}) - \nu(P_\pi(i))
+X_i(\pi) = \nu(P_\pi(i) \cup \lbrace i\rbrace) - \nu(P_\pi(i))
 $$
 
 for each player. The empty coalition is evaluated once per run; one pass then
@@ -344,8 +344,8 @@ $$
 \begin{aligned}
 \delta &= x - \mu \\
 \mu &\leftarrow \mu + \delta / t \\
-M_2 &\leftarrow M_2 + \delta\,(x - \mu) \\
-\mathrm{se}_i &= \sqrt{\frac{M_{2,i}}{(T-1)\,T}}
+M_2 &\leftarrow M_2 + \delta\thinspace(x - \mu) \\
+\mathrm{se}_i &= \sqrt{\frac{M_{2,i}}{(T-1)\thinspace T}}
 \end{aligned}
 $$
 
@@ -432,7 +432,7 @@ Jia et al. (2019), Theorem 1. For one query `(x_test, y_test)`:
 
 $$
 \nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,\lvert S\rvert)}
-  \mathbf{1}\!\left[\, y_{\alpha_k(S)} = y_{\mathrm{test}} \,\right]
+  \mathbf{1}\left[\thinspace y_{\alpha_k(S)} = y_{\mathrm{test}} \thinspace\right]
 $$
 
 where `α_k(S)` is the `k`-th nearest training point to the query among `S`.
@@ -453,7 +453,7 @@ s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N} = y_{\mathrm{test}}]}{N}, \\
 s_{\alpha_i} &= s_{\alpha_{i+1}}
   + \Bigl(\mathbf{1}[y_{\alpha_i} = y_{\mathrm{test}}]
            - \mathbf{1}[y_{\alpha_{i+1}} = y_{\mathrm{test}}]\Bigr)
-    \frac{\min(K,i)}{K\,i}, \\
+    \frac{\min(K,i)}{K\thinspace i}, \\
 \varphi_{\alpha_i} &= s_{\alpha_i}.
 \end{aligned}
 $$
@@ -470,7 +470,7 @@ for `i = N − 1, …, 1`. No binomial coefficients appear, so overflow at
 $$
 \nu(S) = \frac{1}{K} \sum_{i \in S} \mathbf{1}[y_i = y_{\mathrm{test}}],
 \qquad
-\varphi_i = \frac{1}{K}\,\mathbf{1}[y_i = y_{\mathrm{test}}]
+\varphi_i = \frac{1}{K}\thinspace\mathbf{1}[y_i = y_{\mathrm{test}}]
 $$
 
 Averaged over `M` queries:
