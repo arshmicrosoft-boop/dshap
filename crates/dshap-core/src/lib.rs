@@ -15,8 +15,13 @@ pub mod hash;
 pub mod merkle;
 pub mod knn;
 pub mod ingest;
+pub mod provenance;
 
 pub use error::{DshapCoreError, Result};
 pub use merkle::{MerkleTree, MerkleProof, merkle_root, verify_inclusion};
 pub use knn::{knn_shapley, KNNShapleyResult, knn_ratio_vector};
 pub use ingest::{stream_lines, DatasetChunk};
+pub use provenance::{
+    build_escrow_plan, StreamIngestor, IngestConfig, ChunkCommit, ProvenanceCheckpoint,
+    CheckpointedRoot, EscrowPlan, PayoutEntryWithProof,
+};

@@ -28,3 +28,11 @@ htmlcov/
 
 # rust
 target/
+
+# test artifacts (created by dshap-core tests)
+tmp_test_*
+tmp_test_*/
+*.ckpt
+
+# playwright mcp artifacts
+.playwright-mcp/

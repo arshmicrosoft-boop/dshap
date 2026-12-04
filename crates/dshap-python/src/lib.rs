@@ -9,7 +9,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
 use dshap_core::{
-    hash, ingest, knn, merkle, DshapCoreError, MerkleTree,
+    hash, ingest, knn, merkle, provenance, DshapCoreError, MerkleTree,
 };
 
 /// Helper: convert any DshapCoreError into a PyValueError.
@@ -289,6 +289,41 @@ fn knn_ratio_vector_py(n: usize, k: usize) -> PyResult<Vec<f64>> {
     knn::knn_ratio_vector(n, k).map_err(core_err_to_py)
 }
 
+/// Stream a file with checkpointed Merkle roots.
+/// Returns (final_root_hex, total_record_count).
+#[pyfunction]
+fn streaming_ingest(path: &str, records_per_chunk: usize, solidity_compatible: bool) -> PyResult<(String, u64)> {
+    let std_path = std::path::Path::new(path);
+    let ck_path_str = format!("{path}.ckpt");
+    let ck_path = std::path::Path::new(&ck_path_str);
+    let config = provenance::IngestConfig {
+        records_per_chunk,
+        solidity_compatible,
+        ..Default::default()
+    };
+    let mut ingestor = provenance::StreamIngestor::new(std_path, ck_path, config)
+        .map_err(core_err_to_py)?;
+    let (root, count) = ingestor.ingest_all(std_path).map_err(core_err_to_py)?;
+    Ok((root, count))
+}
+
+/// Build an escrow plan from values.json and manifest.json.
+/// Returns a JSON string with the escrow plan.
+#[pyfunction]
+fn build_escrow_plan_py(
+    values_path: &str,
+    manifest_path: &str,
+    dataset_id: &str,
+    token: &str,
+    total_pool: u128,
+) -> PyResult<String> {
+    let vpath = std::path::Path::new(values_path);
+    let mpath = std::path::Path::new(manifest_path);
+    let plan = provenance::build_escrow_plan(vpath, mpath, dataset_id, token, total_pool)
+        .map_err(core_err_to_py)?;
+    serde_json::to_string(&plan).map_err(|e| core_err_to_py(DshapCoreError::Serialization(e)))
+}
+
 /// Python module definition.
 #[pymodule]
 fn dshap_python(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -305,5 +340,7 @@ fn dshap_python(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(blake3_hex, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(knn_shapley_py, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(knn_ratio_vector_py, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(streaming_ingest, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(build_escrow_plan_py, m)?)?;
     Ok(())
 }
