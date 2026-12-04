@@ -141,43 +141,48 @@ Notation:
 
 | Symbol | Meaning |
 |---|---|
-| `D = {0, …, n−1}` | The dataset, viewed as a set of players. |
-| `ν(S)` (`nu` in code) | Value of coalition `S ⊆ D`. |
-| `φ_i` (`phi` in code) | Shapley value of player `i`. |
-| `π` | A uniformly random ordering of `D`. |
-| `P_π(i)` | Players that appear before `i` in `π`. |
-| `1[·]` | Indicator: 1 if true, 0 otherwise. |
-| `C(a, b)` | Binomial coefficient. |
+| $D = \{0,\dots,n-1\}$ | The dataset, viewed as a set of players. |
+| $\nu(S)$ (`nu` in code) | Value of coalition $S \subseteq D$. |
+| $\varphi_i$ (`phi` in code) | Shapley value of player $i$. |
+| $\pi$ | A uniformly random ordering of $D$. |
+| $P_\pi(i)$ | Players that appear before $i$ in $\pi$. |
+| $\mathbf{1}[\cdot]$ | Indicator: 1 if true, 0 otherwise. |
+| $\binom{a}{b}$ | Binomial coefficient. |
 
 ### 2.1 The cooperative game
 
 A valuation problem is a set function
 
-```
-ν : 2^D → ℝ
-```
+$$
+\nu : 2^{D} \to \mathbb{R}
+$$
 
 with two non-negotiable contract rules:
 
-1. **`ν(∅)` is evaluated, never assumed to be zero.** The empty coalition is a
-   real data point: a model with no training data. For the tabular task it is
-   defined as accuracy `0.0`; for KNN it is `0.0` because no neighbour exists.
-2. **`ν` is order-insensitive.** `ν([2, 0]) = ν([0, 2])`, because the engine
+1. **$\nu(\emptyset)$ is evaluated, never assumed to be zero.** The empty
+   coalition is a real data point: a model with no training data. For the
+   tabular task it is defined as accuracy `0.0`; for KNN it is `0.0` because no
+   neighbour exists.
+2. **$\nu$ is order-insensitive.** $\nu([2,0]) = \nu([0,2])$, because the engine
    hands subsets over in scan order. Implementations that depend on order are
    rejected by the contract, not silently normalised.
 
 For tabular data:
 
-```
-ν(S) = accuracy( fit(X_S, y_S), X_val, y_val )
-```
+$$
+\nu(S) = \operatorname{accuracy}\!\left(
+  \operatorname{fit}(X_S, y_S),\, X_{\mathrm{val}},\, y_{\mathrm{val}}
+\right)
+$$
 
 where `fit` is one of the whitelisted deterministic models. For KNN-Shapley:
 
-```
-ν(S) = (1/M) Σ_{q=1}^{M} (1/K) Σ_{k=1}^{min(K, |S|)}
-         1[ y_{α_k(S, q)} = y_q ]
-```
+$$
+\nu(S)
+= \frac{1}{M} \sum_{q=1}^{M} \frac{1}{K}
+  \sum_{k=1}^{\min(K,\lvert S\rvert)}
+  \mathbf{1}\!\left[\, y_{\alpha_k(S,q)} = y_q \,\right]
+$$
 
 where `α_k(S, q)` is the `k`-th nearest training point to query `q` among the
 points in `S`, and `M` is the number of queries.
@@ -193,38 +198,46 @@ run.
 **Subset form.** The value of player `i` is its weighted average marginal
 contribution over all coalitions that do not contain it:
 
-```
-φ_i = Σ_{S ⊆ D \ {i}}
-        [ |S|! (n − |S| − 1)! / n! ] · ( ν(S ∪ {i}) − ν(S) )
-```
+$$
+\varphi_i
+= \sum_{S \subseteq D \setminus \{i\}}
+  \frac{\lvert S\rvert!\,(n-\lvert S\rvert-1)!}{n!}
+  \Bigl(\nu(S \cup \{i\}) - \nu(S)\Bigr)
+$$
 
 **Binomial form.** The same expression, written with a binomial coefficient:
 
-```
-φ_i = (1/n) Σ_{S ⊆ D \ {i}}
-        ( ν(S ∪ {i}) − ν(S) ) / C(n − 1, |S|)
-```
+$$
+\varphi_i
+= \frac{1}{n} \sum_{S \subseteq D \setminus \{i\}}
+  \frac{\nu(S \cup \{i\}) - \nu(S)}
+       {\binom{n-1}{\lvert S\rvert}}
+$$
 
 The equivalence is the identity
 
-```
-|S|! (n − |S| − 1)! / n! = 1 / ( n · C(n − 1, |S|) )
-```
+$$
+\frac{\lvert S\rvert!\,(n-\lvert S\rvert-1)!}{n!}
+= \frac{1}{n\,\binom{n-1}{\lvert S\rvert}}
+$$
 
 **Permutation form.** Average the marginal contribution of `i` over uniformly
 random orderings:
 
-```
-φ_i = E_π [ ν(P_π(i) ∪ {i}) − ν(P_π(i)) ]
-```
+$$
+\varphi_i
+= \mathbb{E}_{\pi}\!\left[
+  \nu(P_\pi(i) \cup \{i\}) - \nu(P_\pi(i))
+\right]
+$$
 
 **Why the forms agree.** Fix a coalition `S` of size `s` that does not contain
 `i`. In a uniformly random ordering, the event “exactly the players in `S` come
 before `i`” has probability
 
-```
-s! (n − s − 1)! / n!
-```
+$$
+\frac{s!\,(n-s-1)!}{n!}
+$$
 
 because the `s` members of `S` can be arranged in `s!` ways, the `n − s − 1`
 non-members can be arranged in `(n − s − 1)!` ways, and `i` sits immediately
@@ -240,10 +253,10 @@ for small `n`. Two formulas, one answer, or the test fails.
 
 | Axiom | Formal statement | Consequence |
 |---|---|---|
-| **Efficiency** | `Σ_i φ_i = ν(D) − ν(∅)` | The whole value is distributed; nothing is created or destroyed. |
-| **Symmetry** | If `ν(S ∪ {i}) = ν(S ∪ {j})` for every `S ⊆ D \ {i, j}`, then `φ_i = φ_j`. | Interchangeable rows get equal prices. |
-| **Null player** | If `ν(S ∪ {i}) = ν(S)` for every `S`, then `φ_i = 0`. | A row that never changes the score is worthless, not “approximately worthless”. |
-| **Additivity** | `φ(ν + μ) = φ(ν) + φ(μ)` | Valuing two games and adding is the same as valuing their sum. |
+| **Efficiency** | $\sum_i \varphi_i = \nu(D) - \nu(\emptyset)$ | The whole value is distributed; nothing is created or destroyed. |
+| **Symmetry** | If $\nu(S \cup \{i\}) = \nu(S \cup \{j\})$ for every $S \subseteq D \setminus \{i,j\}$, then $\varphi_i = \varphi_j$. | Interchangeable rows get equal prices. |
+| **Null player** | If $\nu(S \cup \{i\}) = \nu(S)$ for every $S$, then $\varphi_i = 0$. | A row that never changes the score is worthless, not “approximately worthless”. |
+| **Additivity** | $\varphi(\nu + \mu) = \varphi(\nu) + \varphi(\mu)$ | Valuing two games and adding is the same as valuing their sum. |
 
 Shapley (1953) proved that these four axioms **uniquely** determine `φ`. That is
 the reason this project does not invent an attribution heuristic: any method
@@ -263,10 +276,12 @@ The axioms are tested directly, not inferred from the implementation:
 
 1. Evaluate `ν` for every mask. `ν(∅)` is mask `0`; `ν(D)` is mask `2^n − 1`.
 2. Precompute the coalition size of every mask.
-3. Precompute the weight `w(s) = s! (n − 1 − s)! / n!` for each size `s < n`.
-4. For each player `i`, sum `w(|S|) · (ν(S ∪ {i}) − ν(S))` over masks without
-   bit `i`.
-5. Report `efficiency_residual = |Σφ_i − (ν(D) − ν(∅))|`.
+3. Precompute the weight $w(s) = \frac{s!\,(n-1-s)!}{n!}$ for each size $s < n$.
+4. For each player $i$, sum
+   $w(\lvert S\rvert)\,\bigl(\nu(S \cup \{i\}) - \nu(S)\bigr)$ over masks
+   without bit $i$.
+5. Report
+   $\mathrm{efficiency\_residual} = \lvert\sum_i \varphi_i - (\nu(D) - \nu(\emptyset))\rvert$.
 
 Cost:
 
@@ -287,9 +302,9 @@ Algorithm 1 of Ghorbani & Zou (2019).
 
 **One permutation.** Draw `π` uniformly. Walk the ordering and define
 
-```
-X_i(π) = ν(P_π(i) ∪ {i}) − ν(P_π(i))
-```
+$$
+X_i(\pi) = \nu(P_\pi(i) \cup \{i\}) - \nu(P_\pi(i))
+$$
 
 for each player. The empty coalition is evaluated once per run; one pass then
 costs `n` value-function evaluations and produces one sample of every player's
@@ -297,23 +312,25 @@ marginal (`n + 1` if you count `ν(∅)`).
 
 **Estimator.** For `T` independent orderings:
 
-```
-φ̂_i = (1/T) Σ_{t=1}^{T} X_i(π_t)
-```
+$$
+\hat{\varphi}_i = \frac{1}{T} \sum_{t=1}^{T} X_i(\pi_t)
+$$
 
 **Unbiasedness.** By linearity of expectation and the permutation form,
 
-```
-E[φ̂_i] = E_π[X_i(π)] = φ_i
-```
+$$
+\mathbb{E}[\hat{\varphi}_i]
+= \mathbb{E}_{\pi}[X_i(\pi)]
+= \varphi_i
+$$
 
 so TMC without truncation is unbiased for the exact Shapley value.
 
 **Telescoping and efficiency.** For any fixed ordering, the marginals telescope:
 
-```
-Σ_i X_i(π) = ν(D) − ν(∅)
-```
+$$
+\sum_i X_i(\pi) = \nu(D) - \nu(\emptyset)
+$$
 
 Therefore the sample mean satisfies efficiency *exactly*, up to floating-point
 rounding, even though individual values are random. Randomness changes the
@@ -323,12 +340,14 @@ variance, not the sum. This is tested as
 **Variance and standard error.** With Welford's online algorithm, no
 `T × n` matrix is stored:
 
-```
-δ       = x − μ
-μ       ← μ + δ / t
-M2      ← M2 + δ · (x − μ)
-se_i    = sqrt( M2_i / ((T − 1) · T) )
-```
+$$
+\begin{aligned}
+\delta &= x - \mu \\
+\mu &\leftarrow \mu + \delta / t \\
+M_2 &\leftarrow M_2 + \delta\,(x - \mu) \\
+\mathrm{se}_i &= \sqrt{\frac{M_{2,i}}{(T-1)\,T}}
+\end{aligned}
+$$
 
 Memory is `O(n)` instead of `O(T n)`. The per-player standard error is reported
 on every result, and `estimator.py` provides normal-approximation confidence
@@ -348,9 +367,9 @@ Two policies are implemented; both are opt-in, and the default is `none`.
 **Performance truncation** (Ghorbani & Zou, Algorithm 1). Stop at the first
 prefix `S_k` with
 
-```
-ν(S_k) ≥ ν(D) − ε
-```
+$$
+\nu(S_k) \ge \nu(D) - \varepsilon
+$$
 
 and credit every remaining player zero. The intuition is that once the model is
 within `ε` of its full-data score, the rest of the ordering cannot matter much.
@@ -362,9 +381,9 @@ has no efficiency guarantee.
 **The honest bias statement.** Truncation changes the estimand. For a truncated
 permutation the total credited value is
 
-```
-ν(S_stop) − ν(∅)
-```
+$$
+\nu(S_{\mathrm{stop}}) - \nu(\emptyset)
+$$
 
 rather than `ν(D) − ν(∅)`. Performance truncation guarantees
 `ν(S_stop) ≥ ν(D) − ε`, so the aggregate can lose at most `ε` per permutation
@@ -411,10 +430,10 @@ diagnostics. G-Shapley is a cheap screening column, not a settlement primitive.
 
 Jia et al. (2019), Theorem 1. For one query `(x_test, y_test)`:
 
-```
-ν(S) = (1/K) · Σ_{k=1}^{min(K, |S|)}
-         1[ y_{α_k(S)} = y_test ]
-```
+$$
+\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,\lvert S\rvert)}
+  \mathbf{1}\!\left[\, y_{\alpha_k(S)} = y_{\mathrm{test}} \,\right]
+$$
 
 where `α_k(S)` is the `k`-th nearest training point to the query among `S`.
 
@@ -428,15 +447,16 @@ recurrence, and it is the utility for which Theorem 1 is stated. Using
 **Sorted recurrence.** Sort the training points by distance to the query:
 `α_1, …, α_N`. For `N ≥ K`:
 
-```
-s_{α_N} = 1[ y_{α_N} = y_test ] / N
-
-s_{α_i} = s_{α_{i+1}}
-        + ( 1[ y_{α_i} = y_test ] − 1[ y_{α_{i+1}} = y_test ] )
-          · min(K, i) / (K · i)
-
-φ_{α_i} = s_{α_i}
-```
+$$
+\begin{aligned}
+s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N} = y_{\mathrm{test}}]}{N}, \\
+s_{\alpha_i} &= s_{\alpha_{i+1}}
+  + \Bigl(\mathbf{1}[y_{\alpha_i} = y_{\mathrm{test}}]
+           - \mathbf{1}[y_{\alpha_{i+1}} = y_{\mathrm{test}}]\Bigr)
+    \frac{\min(K,i)}{K\,i}, \\
+\varphi_{\alpha_i} &= s_{\alpha_i}.
+\end{aligned}
+$$
 
 for `i = N − 1, …, 1`. No binomial coefficients appear, so overflow at
 `N = 10^6` is structurally impossible.
@@ -447,16 +467,17 @@ for `i = N − 1, …, 1`. No binomial coefficients appear, so overflow at
   reduces to the additive case. It is still exact.
 - `N < K`: no point is ever pushed out of the neighbourhood, so `ν` is additive:
 
-```
-ν(S) = (1/K) Σ_{i ∈ S} 1[ y_i = y_test ]
-φ_i  = (1/K) · 1[ y_i = y_test ]
-```
+$$
+\nu(S) = \frac{1}{K} \sum_{i \in S} \mathbf{1}[y_i = y_{\mathrm{test}}],
+\qquad
+\varphi_i = \frac{1}{K}\,\mathbf{1}[y_i = y_{\mathrm{test}}]
+$$
 
 Averaged over `M` queries:
 
-```
-φ_i = (1 / (M K)) · Σ_{q=1}^{M} 1[ y_i = y_q ]
-```
+$$
+\varphi_i = \frac{1}{M K} \sum_{q=1}^{M} \mathbf{1}[y_i = y_q]
+$$
 
 The implementation computes this from class counts, not by enumerating subsets.
 The recurrence is **not** used for `N < K`: it violates efficiency there (for
@@ -465,15 +486,16 @@ The recurrence is **not** used for `N < K`: it violates efficiency there (for
 **Multi-query.** The value of a coalition is the mean over queries. Shapley is
 additive, so the per-query values are averaged:
 
-```
-φ_i = (1/M) Σ_q φ_i^{(q)}
-```
+$$
+\varphi_i = \frac{1}{M} \sum_{q=1}^{M} \varphi_i^{(q)}
+$$
 
 **Vectorised evaluation.** For a batch of `B` queries, the implementation:
 
 1. computes squared distances with the expansion
-   `‖x − q‖² = ‖x‖² − 2x·q + ‖q‖²` (never ranks by raw dot product, which is
-   only equivalent when all norms are equal);
+   $\lVert x-q\rVert^2 = \lVert x\rVert^2 - 2x\cdot q + \lVert q\rVert^2$
+   (never ranks by raw dot product, which is only equivalent when all norms are
+   equal);
 2. performs one stable `argsort` per query;
 3. builds the indicator vector `1[y = y_q]`;
 4. evaluates the recurrence as a reverse cumulative sum of
@@ -502,9 +524,13 @@ different batch sizes. In the validated range the observed error is `0.0` at the
 test tolerance.
 
 **Diagnostics.** KNN reports the measured full-coalition utility
-`ν(D) = mean_q (1/K) Σ_{k≤K} 1[y_{α_k} = y_q]` (the `nu_full` field), not an
-assumed endpoint. The efficiency residual is then `|Σφ − ν(D)|`, and `ν(∅) = 0`
-is stated rather than inferred. This matters because an earlier version reported
+$$
+\nu(D) = \frac{1}{M} \sum_{q=1}^{M} \frac{1}{K} \sum_{k \le K}
+\mathbf{1}[y_{\alpha_k} = y_q]
+$$
+(the `nu_full` field), not an assumed endpoint. The efficiency residual is then
+$\lvert\sum_i \varphi_i - \nu(D)\rvert$, and $\nu(\emptyset) = 0$ is stated
+rather than inferred. This matters because an earlier version reported
 a hardcoded residual of `0.0`, which was a claim, not a measurement.
 
 **Monte Carlo fallback.** `dshap.knn.mc` builds the same utility as a plain
