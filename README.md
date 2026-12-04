@@ -4,9 +4,18 @@
 
 ![Python](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/license-MIT-2ea44f)
-![Tests](https://img.shields.io/badge/tests-165%20passing-2ea44f)
+![Tests](https://img.shields.io/badge/tests-189%20passing-2ea44f)
 ![Typing](https://img.shields.io/badge/mypy-strict-4B8BBE)
 ![Status](https://img.shields.io/badge/status-alpha-orange)
+
+**In three lines**
+
+1. **Value every row.** An exact oracle for small games; TMC, G-Shapley and
+   `O(N log N)` KNN-Shapley for real ones.
+2. **Prove it.** The same seed is bit-identical for 1 or 12 workers, resume
+   equals an uninterrupted run, and every job ends in a Merkle-committed manifest.
+3. **Act on it.** `dshap prune` removes toxic rows, and a measured benchmark
+   shows validation accuracy rising while the training set shrinks.
 
 `dshap-engine` is an independent, clean-room implementation of Data Shapley: a
 way to assign a principled price to every row of a training dataset. It ships an
@@ -20,6 +29,29 @@ approximation to a well-defined game is checked against brute force.
 
 > **One sentence:** Data Shapley answers “what is this row worth?”; this project
 > answers “how do you know, how do you reproduce it, and how do you pay it out?”
+
+### Headline result: negative-Shapley rows are usually the noise
+
+Synthetic 3-class dataset, 2,000 training rows, 20% corrupted labels, exact
+KNN-Shapley (`k=10`), 500 clean held-out queries, seed 0. Remove the lowest-φ
+rows first, then compare with removing the same number at random:
+
+| Rows dropped | Rows left | Lowest-φ accuracy | Random-drop accuracy |
+|---:|---:|---:|---:|
+| 0% | 2,000 | 0.9740 | 0.9740 |
+| 10% | 1,800 | 0.9780 | 0.9712 |
+| 20% | 1,600 | **0.9820** | 0.9660 |
+| 30% | 1,400 | 0.9820 | 0.9664 |
+| 40% | 1,200 | 0.9860 | 0.9564 |
+
+At 20% removal the model is **more accurate on 20% less data**, while random
+removal loses accuracy. 381 of the 400 corrupted rows have negative Shapley
+value. These are measured numbers from `benchmarks/results/pruning_lift.json`,
+not a projection; reproduce them with:
+
+```bash
+uv run python benchmarks/pruning_lift.py --json benchmarks/results/pruning_lift.json
+```
 
 ---
 
@@ -798,6 +830,7 @@ tests would stop covering it, and determinism is a contract, not a feature.
 | `dshap.ingest` | CSV and `.npy` readers, canonical row hashes, deterministic splits |
 | `dshap.models` | whitelisted deterministic `ridge` and `centroid` models |
 | `dshap.results` | values-file schema, atomic writes |
+| `dshap.prune` | explicit keep masks, filtered datasets, pruning reports |
 | `dshap.manifest` | canonical JSON, Merkle tree/proofs, payout apportionment |
 | `dshap.jobs` | `JobSpec`, job store, admission, `execute`, `run_job`, artifacts |
 | `dshap.cli` | console entry point |
@@ -836,6 +869,11 @@ $DSHAP_HOME/                   # default: ./.dshap/
     checkpoint.bin             # per-permutation checkpoint log (TMC)
     values.json                # row ids, hashes, phi, stderr, metadata
     manifest.json              # Merkle-committed payout manifest
+    pruned/                    # optional: filtered data, values and prune report
+      data.csv | vectors.npy
+      labels.npy
+      values.json
+      report.json
 ```
 
 `DSHAP_HOME` overrides the default. The CLI writes only under it; the API reads
@@ -867,6 +905,7 @@ is no second estimator, no second serialiser, and no second payout policy.
 | 4 | Job runner, CLI, Merkle payout manifest | done |
 | 5 | Local HTTP API | done |
 | 6 | Tabular + text examples, reproducible benchmark, docs | done |
+| 7 | Pruning command + API, accuracy-lift benchmark | done |
 
 ### 4.2 Estimators
 
@@ -890,23 +929,64 @@ is no second estimator, no second serialiser, and no second payout policy.
   editing a file creates a new one.
 - **SQLite coalition cache** — namespaced by configuration, WAL, batched commits.
 - **Admission control** — memory and row caps checked before training.
-- **Atomic artifacts** — `spec.json`, `values.json`, `manifest.json` are written
-  through a temporary file and renamed.
+- **Atomic artifacts** — `spec.json`, `values.json`, `manifest.json`, and the
+  pruning report are written through a temporary file and renamed; pruned CSVs
+  are streamed row-by-row.
+- **Pruning** — `dshap prune` and `POST /v1/jobs/{id}/prune` turn a valuation into
+  a filtered dataset plus a report. The policy is explicit and ties are broken by
+  `row_id`, so the same values file always produces the same keep mask. Source
+  files are never overwritten, and a failed CSV write leaves no partial
+  destination.
 
 ### 4.4 Interfaces
 
-- **CLI** — `value knn|tmc|exact`, `manifest build|verify|proof`, `cache stats`,
-  `serve`, `demo`.
-- **HTTP API** — health, submit, list, get, values, manifest, proof; bearer auth;
-  path containment; idempotent submission.
+- **CLI** — `value knn|tmc|exact`, `prune`, `manifest build|verify|proof`,
+  `cache stats`, `serve`, `demo`.
+- **HTTP API** — health, submit, list, get, values, manifest, proof, prune; bearer
+  auth; path containment; idempotent submission.
 - **Library** — `exact_shapley`, `tmc_shapley`, `gshap_shapley`, `knn_shapley`,
-  `run_job`, `build_manifest`, `verify_manifest`.
+  `plan_prune`, `filter_values`, `run_job`, `build_manifest`, `verify_manifest`.
 - **Values file** — portable JSON with row ids, row hashes, `phi`, `stderr`, and
   provenance metadata.
 - **Manifest** — canonical JSON, RFC 6962 Merkle root and proofs, integer basis
   points, self-hash.
 
-### 4.5 What is deliberately absent
+### 4.5 Pruning
+
+A valuation is only useful if it changes a decision. `dshap prune` makes the
+decision explicit and reproducible:
+
+```bash
+dshap prune \
+  --values runs/<job_id>/values.json \
+  --data data.csv \
+  --drop-bottom-pct 20 \
+  --out-data data.pruned.csv \
+  --report prune-report.json
+```
+
+Exactly one policy applies:
+
+| Policy | Removes | Guarantee |
+|---|---|---|
+| `--drop-negative` (default) | `phi_i < 0` | Zero and positive rows are kept. |
+| `--drop-bottom-pct PCT` | the lowest `ceil(n · PCT / 100)` rows | Exact count; ties broken by `row_id`. |
+| `--threshold T` | `phi_i < T` | Inclusive threshold, stated in the report. |
+
+The report records `rows_total`, `rows_kept`, `rows_removed`,
+`removed_fraction`, `phi_sum_before`, `phi_sum_after`, `value_removed`,
+`value_recovered = Σ max(−φ_removed, 0)`, and the effective `threshold`.
+`value_recovered` is the headline number: how much negative contribution the
+pruned rows were imposing. The filtered dataset contains the **valued rows**
+(the training split); validation rows were never scored and are not included.
+
+The API exposes the same operation as
+`POST /v1/jobs/{job_id}/prune` with a body such as
+`{"policy": "bottom-pct", "drop_bottom_pct": 20}`. It writes
+`pruned/data.csv` (or `vectors.npy` + `labels.npy`), `pruned/values.json` and
+`pruned/report.json` under the run directory.
+
+### 4.6 What is deliberately absent
 
 Web UI, blockchain adapters, GPU kernels, multi-tenant auth, distributed
 scheduling, plugin loading of arbitrary model code. The last one is a security
@@ -982,6 +1062,15 @@ Cache inspection:
 uv run dshap cache stats
 ```
 
+Prune a completed valuation and write the filtered dataset plus report:
+
+```bash
+uv run dshap prune \
+  --values values.json --data train.csv \
+  --drop-bottom-pct 20 \
+  --out-data train.pruned.csv --report prune-report.json
+```
+
 ### 5.4 HTTP API
 
 ```bash
@@ -1009,6 +1098,7 @@ curl -X POST http://127.0.0.1:8787/v1/jobs \
 | `GET` | `/v1/jobs/{id}/values` | Values table |
 | `GET` | `/v1/jobs/{id}/manifest` | Payout manifest |
 | `GET` | `/v1/jobs/{id}/proof/{row_id}` | Merkle inclusion proof |
+| `POST` | `/v1/jobs/{id}/prune` | Filter low-value rows; write dataset + report |
 
 The API refuses to bind a non-loopback address without a token, refuses paths
 outside `--data-root`, and rejects over-budget jobs before training starts.
@@ -1091,7 +1181,49 @@ These are wall-clock numbers on one laptop, not a scaling promise. The measured
 range stops at 20k rows and 100 queries; one million rows is a different
 experiment. Run the benchmark on the machine you care about.
 
-### 6.2 Complexity
+### 6.2 Pruning lift benchmark
+
+`benchmarks/pruning_lift.py` asks a falsifiable question: does removing
+negative/low-value rows improve a model? The protocol is fixed before looking at
+the result:
+
+1. Sample 2,000 training rows from 3 Gaussian classes (`dim=8`).
+2. Corrupt 20% of training labels (400 rows).
+3. Score every row with exact KNN-Shapley (`k=10`, 100 clean queries used as the
+   coalition utility, 500 held-out queries for evaluation).
+4. Remove rows in ascending φ order and measure KNN accuracy on the held-out set.
+5. Repeat with random removal of the same size, 5 seeds, as the control.
+
+| Rows dropped | Rows left | Lowest-φ accuracy | Random-drop accuracy | Lift vs random |
+|---:|---:|---:|---:|---:|
+| 0% | 2,000 | 0.9740 | 0.9740 | +0.0000 |
+| 5% | 1,900 | 0.9760 | 0.9704 | +0.0056 |
+| 10% | 1,800 | 0.9780 | 0.9712 | +0.0068 |
+| 15% | 1,700 | 0.9800 | 0.9696 | +0.0104 |
+| 20% | 1,600 | **0.9820** | 0.9660 | **+0.0160** |
+| 25% | 1,500 | 0.9800 | 0.9664 | +0.0136 |
+| 30% | 1,400 | 0.9820 | 0.9664 | +0.0156 |
+| 35% | 1,300 | 0.9800 | 0.9628 | +0.0172 |
+| 40% | 1,200 | **0.9860** | 0.9564 | **+0.0296** |
+
+The default `--drop-negative` policy removes 414 rows and scores 0.9820. Of the
+400 corrupted rows, **381 have negative Shapley value** — the valuation found the
+noise without being told where it was. Random removal never beats the baseline.
+
+Raw output: `benchmarks/results/pruning_lift.json` (Windows 11, Python 3.12.13,
+NumPy 2.5.5). Reproduce:
+
+```bash
+uv run python benchmarks/pruning_lift.py \
+  --json benchmarks/results/pruning_lift.json
+```
+
+This is a synthetic, separable classification result. It demonstrates that the
+pipeline is wired end to end; it is not evidence that every dataset improves
+after pruning. Treat it as a protocol to rerun on your data, not a universal
+claim.
+
+### 6.3 Complexity
 
 | Estimator | Time | Memory |
 |---|---|---|
@@ -1099,11 +1231,11 @@ experiment. Run the benchmark on the machine you care about.
 | TMC | `O(T n)` value evaluations | `O(n)`, plus on-disk cache/checkpoint |
 | G-Shapley | `O(T n)` gradient steps + scores | `O(n)` |
 | KNN exact | `O(M N log N)` | `O(N B)` for query batch `B` |
-| KNN MC | `O(T n)` value evaluations, each `O(|S| M)` | `O(N M)` for the match matrix |
+| KNN MC | `O(T n)` value evaluations, each `O(\|S\| M)` | `O(N M)` for the match matrix |
 | Manifest | `O(N log N)` (sort + apportionment) | `O(N)` |
 | Proof | `O(log N)` verification | `O(log N)` |
 
-### 6.3 Correctness strategy
+### 6.4 Correctness strategy
 
 1. **An oracle, not a vibe.** `exact_shapley` enumerates every coalition. Every
    estimator that targets a fixed game (TMC, KNN, KNN MC) is compared against it
@@ -1117,8 +1249,11 @@ experiment. Run the benchmark on the machine you care about.
    fallback.
 6. **Negative tests.** Malformed inputs, path escapes, over-budget jobs, unknown
    fields, and tampered manifests must fail.
+7. **Actions are reproducible.** Pruning is tested for exact drop counts,
+   deterministic tie-breaks, policy exclusivity, and byte-stable reports, so the
+   same values file always yields the same filtered dataset.
 
-### 6.4 Test matrix
+### 6.5 Test matrix
 
 | Test file | What it proves |
 |---|---|
@@ -1134,11 +1269,12 @@ experiment. Run the benchmark on the machine you care about.
 | `test_ingest.py` | Record hashing, splits, malformed CSV/embeddings |
 | `test_models.py` | Whitelist, determinism, empty coalition, accuracy |
 | `test_manifest.py` | Canonical bytes, Merkle proofs, payouts, tamper detection |
+| `test_prune.py` | Policy exclusivity, exact drop counts, tie-breaks, filtered artifacts |
 | `test_jobs.py` | Idempotency, admission, reuse verification, artifacts, worker invariance |
-| `test_api.py` | Auth, containment, body limit (413), 400, 404, proof verification |
-| `test_cli.py` | End-to-end commands and non-zero exits |
+| `test_api.py` | Auth, containment, body limit (413), 400, 404, proof, prune |
+| `test_cli.py` | End-to-end commands, prune, and non-zero exits |
 
-**165 tests** pass locally. CI runs the same suite on Ubuntu and Windows with
+**189 tests** pass locally. CI runs the same suite on Ubuntu and Windows with
 Python 3.11 and 3.12.
 
 ```bash
@@ -1176,13 +1312,13 @@ and the invariants are tested; it does not mean a 1.0 SLA.
 
 | Area | Status | Evidence | Remaining before 1.0 |
 |---|---|---|---|
-| Correctness | Strong | Oracle, axioms, 165 tests | External parity run |
+| Correctness | Strong | Oracle, axioms, 189 tests | External parity run |
 | Determinism | Strong | Worker/resume bit-identity tests | Soak test across platforms |
 | API safety | Strong | Auth, containment, admission tests | TLS/multi-tenant design |
 | Data safety | Strong | Atomic writes, canonical hashes | Fuzzing of parsers |
 | Packaging | Basic | `uv`, hatchling, console script | PyPI release, versioning policy |
 | Observability | Basic | Diagnostics in values/manifest | Structured logs, metrics |
-| Performance | Measured | KNN benchmark to 20k rows | Larger-N benchmark, profiling |
+| Performance | Measured | KNN benchmark to 20k rows; pruning-lift study | Larger-N benchmark, profiling |
 | Documentation | Strong | README, MATH, ARCHITECTURE, SECURITY, MANIFEST, PRIOR_ART | API reference |
 
 **Before calling it 1.0:**
@@ -1272,6 +1408,11 @@ Every approximation and every source of error, in one table:
 - Distance-weighted KNN and KNN regression as declared variants.
 - GPU backend for tabular retraining; keep the CPU path as the reference.
 - Larger-N benchmarks and a memory-ceiling calculator.
+- **Optional v1.2 Rust/PyO3 kernel.** Ship `dshap._core` as an opt-in extra
+  (Rayon parallel query loops, partial top-K instead of a full argsort) for
+  100k+ row workloads. The NumPy path remains the default zero-build reference;
+  the Rust kernel must reproduce it bit-for-bit on the test fixtures before it
+  is advertised.
 
 **Long term (1.0+) — platform**
 
@@ -1318,16 +1459,17 @@ src/dshap/
   ingest/           # CSV / embeddings, hashing, splits
   models.py         # ridge / centroid
   results.py        # values schema
+  prune.py          # pruning policies, filtered datasets, reports
   manifest.py       # canonical JSON, Merkle, payouts
   jobs.py           # job spec, store, admission, execute
   cli.py            # console entry point
   api.py            # FastAPI transport
   estimator.py      # intervals, rank correlation, stability
 
-tests/              # 165 tests, oracle-backed
+tests/              # 189 tests, oracle-backed
 docs/               # MATH, ARCHITECTURE, SECURITY, MANIFEST, PRIOR_ART
 examples/           # noise detection, text embeddings
-benchmarks/         # KNN benchmark + measured JSON
+benchmarks/         # KNN + pruning-lift benchmarks, measured JSON
 ```
 
 ### 8.7 Contributing

@@ -44,6 +44,7 @@ would stop covering it, and determinism is a contract, not a feature.
 | `dshap.ingest` | CSV and `.npy` readers, canonical row hashes, deterministic splits |
 | `dshap.models` | whitelisted deterministic `ridge` and `centroid` models |
 | `dshap.results` | values-file schema, atomic writes |
+| `dshap.prune` | pruning policies, exact keep masks, filtered datasets, canonical reports |
 | `dshap.manifest` | canonical JSON, Merkle tree/proofs, payout apportionment |
 | `dshap.jobs` | `JobSpec`, job store, admission, `execute`, `run_job`, artifacts |
 | `dshap.cli` | console entry point |
@@ -65,6 +66,11 @@ would stop covering it, and determinism is a contract, not a feature.
 4. `execute` reads and splits the data, checks admission, runs the estimator,
    then writes `spec.json`, `values.json` and `manifest.json` under
    `runs/<job_id>/`.
+5. Pruning is a separate, reproducible action. `dshap prune` reads a completed
+   `values.json`, computes a keep mask from exactly one policy, and writes the
+   filtered dataset plus a canonical report. The API performs the same step under
+   `runs/<job_id>/pruned/` after verifying the manifest. Pruning never runs an
+   estimator and never mutates the original values file.
 
 The API serialises step 3–4 under a global lock. That is a deliberate v1
 trade-off: one heavy job at a time beats an OOM kill halfway through a long run.
@@ -103,6 +109,11 @@ $DSHAP_HOME/                   # default: ./.dshap/
     checkpoint.bin             # per-permutation checkpoint log (TMC)
     values.json                # row ids, hashes, phi, stderr, metadata
     manifest.json              # Merkle-committed payout manifest
+    pruned/                    # optional pruning output
+      data.csv | vectors.npy   # filtered valued rows
+      labels.npy               # filtered labels (embedding jobs)
+      values.json              # filtered values with the prune report in metadata
+      report.json              # canonical pruning impact report
 ```
 
 `DSHAP_HOME` overrides the default. The CLI writes only under it; the API reads
@@ -145,8 +156,10 @@ missing:
 - over-budget job → `AdmissionError` before training starts.
 - API maps `AdmissionError` to 413, containment violations to 403, missing jobs
   to 404, reading artifacts of a non-completed job to 409, and malformed specs
-  to 400. A `running` row left by a crash is reclaimed on resubmission rather
-  than refused, because checkpoints make replay safe.
+  or ambiguous pruning policies to 400. A `running` row left by a crash is
+  reclaimed on resubmission rather than refused, because checkpoints make replay
+  safe. Pruning output is written under `runs/<job_id>/pruned/`; filesystem
+  failures surface as 422 rather than a partial success.
 
 ## Phase gates
 
@@ -158,6 +171,7 @@ missing:
 | 4 | canonical JSON byte-stability, Merkle proofs, bps sum == 10000 | `tests/test_manifest.py` |
 | 5 | idempotent submit, auth refusal off-loopback, over-budget rejected pre-train | `tests/test_api.py` |
 | 6 | one-command noise-detection example and reproducible benchmark | `examples/02_noise_detection.py`, `benchmarks/bench_knn.py` |
+| 7 | pruning policy determinism and measured downstream lift | `tests/test_prune.py`, `benchmarks/results/pruning_lift.json` |
 
 ## Deliberately absent
 
@@ -165,3 +179,7 @@ Web UI, blockchain adapters, GPU kernels, multi-tenant auth, distributed
 scheduling, plugin loading of arbitrary model code. The last one is a security
 decision, not a scope decision: the API accepts only whitelisted model specs,
 because "load this pickle" is an RCE with extra steps.
+
+The NumPy KNN path is the reference implementation. A Rust/PyO3 kernel is a
+documented v1.2 extension point, not a hidden build dependency: `pip install
+dshap-engine` must stay a zero-compile install.
