@@ -12,7 +12,9 @@
 pub mod checkpoint;
 pub mod stream;
 pub mod bridge;
+pub mod windowed_stream;
 
 pub use checkpoint::{ProvenanceCheckpoint, CheckpointedRoot};
 pub use stream::{StreamIngestor, IngestConfig, ChunkCommit};
 pub use bridge::{EscrowPlan, PayoutEntryWithProof, build_escrow_plan};
+pub use windowed_stream::{stream_file_byte_bounded, stream_file_byte_bounded_sha256, DEFAULT_WINDOW_BYTES};

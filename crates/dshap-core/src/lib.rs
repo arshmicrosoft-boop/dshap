@@ -24,4 +24,5 @@ pub use ingest::{stream_lines, DatasetChunk};
 pub use provenance::{
     build_escrow_plan, StreamIngestor, IngestConfig, ChunkCommit, ProvenanceCheckpoint,
     CheckpointedRoot, EscrowPlan, PayoutEntryWithProof,
+    stream_file_byte_bounded, stream_file_byte_bounded_sha256, DEFAULT_WINDOW_BYTES,
 };

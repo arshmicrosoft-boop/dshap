@@ -307,6 +307,31 @@ fn streaming_ingest(path: &str, records_per_chunk: usize, solidity_compatible: b
     Ok((root, count))
 }
 
+/// Stream a file in byte-bounded windows (O(1) memory, no OOM on gigabyte files).
+/// Returns total record count. Calls callback per window via the Python side.
+#[pyfunction]
+fn streaming_ingest_windowed(path: &str, window_mb: usize, solidity_compatible: bool) -> PyResult<u64> {
+    let std_path = std::path::Path::new(path);
+    let window_bytes = window_mb * 1024 * 1024;
+    let use_keccak = solidity_compatible;
+
+    let mut total = 0u64;
+    if use_keccak {
+        let result = provenance::stream_file_byte_bounded(std_path, Some(window_bytes), |_idx, _hashes| {
+            total += _hashes.len() as u64;
+            Ok(())
+        });
+        result.map_err(core_err_to_py)?;
+    } else {
+        let result = provenance::stream_file_byte_bounded_sha256(std_path, Some(window_bytes), |_idx, _hashes| {
+            total += _hashes.len() as u64;
+            Ok(())
+        });
+        result.map_err(core_err_to_py)?;
+    }
+    Ok(total)
+}
+
 /// Build an escrow plan from values.json and manifest.json.
 /// Returns a JSON string with the escrow plan.
 #[pyfunction]
@@ -341,6 +366,7 @@ fn dshap_python(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(knn_shapley_py, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(knn_ratio_vector_py, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(streaming_ingest, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(streaming_ingest_windowed, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(build_escrow_plan_py, m)?)?;
     Ok(())
 }

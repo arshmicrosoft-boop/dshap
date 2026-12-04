@@ -32,6 +32,7 @@ target/
 # test artifacts (created by dshap-core tests)
 tmp_test_*
 tmp_test_*/
+tmp_windowed_*
 *.ckpt
 
 # playwright mcp artifacts
