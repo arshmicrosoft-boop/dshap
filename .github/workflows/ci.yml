@@ -75,8 +75,7 @@ jobs:
       - name: Build Wheel via Maturin
         uses: PyO3/maturin-action@v1
         with:
-          manifest-path: crates/dshap-python/Cargo.toml
-          args: --release --out dist
+          args: --release --manifest-path crates/dshap-python/Cargo.toml --out dist
       - name: Upload Wheels to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
