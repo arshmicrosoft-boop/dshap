@@ -216,3 +216,31 @@ Pruning operates on the **valued rows** (the training split). Validation rows
 were never scored, so they are not emitted in the filtered dataset. Joining a
 filtered training file back to an original dataset must therefore use `row_id`
 provenance, not positional alignment.
+
+## 8. Embedding space (commitment, not implementation)
+
+KNN-Shapley operates on whatever metric space the embeddings live in. The
+theory above says nothing about it, so two coordinators embedding the same
+corpus with different models — or the same model with different projection
+matrices — produce incomparable $\phi$ vectors and different Merkle roots.
+That is not a rounding difference; it is a different valuation.
+
+The commitment, therefore, must extend past the raw bytes to the space the
+rows are embedded in. The manifest must record, before any root is computed:
+
+$$
+\texttt{embedding} = \{\, \texttt{source},\ \texttt{transform},\ \texttt{seed},\ \texttt{dim\_out},\ \texttt{hash} \,\}
+$$
+
+where $\texttt{hash}$ commits to the transform itself — e.g. the digest of
+the seeded random-projection matrix $P \in \mathbb{R}^{d \times k}$ with
+$k \in \{64, 128\}$, or of a Matryoshka slice of the encoder's output — not
+merely to the embedding vectors it produces. A verifier then checks both
+`embedding.hash` and the data root; two pipelines agreeing on both are
+provably running the same valuation.
+
+Status: **specified, not implemented.** The current engine hashes raw bytes
+and is agnostic to what the rows mean. This is the single largest source of
+silent non-reproducibility in a multi-party deployment, and it must be closed
+before any untrusted third party relies on a committed root. See
+`docs/SECURITY.md` §12.

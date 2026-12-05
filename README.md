@@ -204,7 +204,8 @@ forge test --fuzz-runs 10000              # 15 Foundry tests
 - [x] Deploy script validated end-to-end on local Anvil (chain 31337)
 - [x] Byte-windowed streaming: 64 MiB window, `O(log N)` state
 - [x] Criterion suite + end-to-end benchmark (10 GiB → 33.6 s)
-- [x] Noir ZK anonymous claims with Poseidon nullifiers
+- [x] Noir ZK circuit compiles + witness test passes (
+argo test); proving/verifier deployment not wired
 - [x] Bittensor validator scoring hook
 - [ ] Deploy `DatasetRegistry` to Arbitrum Sepolia (no live address yet)
 - [ ] Publish wheels to PyPI (`dshap-engine`, `dshap-python`)
