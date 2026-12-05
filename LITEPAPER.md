@@ -38,19 +38,21 @@ The catch: exact Shapley computation is `O(2^N)` — intractable beyond ~30 rows
 
 For KNN utility (Jia et al., 2019), the value of coalition `S` for query `q` is:
 
-```
-ν(S) = (1/K) · Σ_{k=1}^{min(K,|S|)} 1[y_{α_k(S,q)} = y_q]
-```
+$$
+\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,|S|)} \mathbf{1}\!\left[\, y_{\alpha_k(S,q)} = y_q \,\right]
+$$
 
 where `α_k(S,q)` is the k-th nearest training point to `q` among `S`.
 
 **Key insight**: The denominator is `K` unconditionally — not `min(K,|S|)`. This makes marginal contributions telescope into a backward recurrence:
 
-```
-s_{α_N}   = 1[y_{α_N} = y_test] / N
-s_{α_i}   = s_{α_{i+1}} + (1[y_{α_i}=y_test] - 1[y_{α_{i+1}}=y_test]) · min(K,i)/(K·i)
-φ_{α_i}   = s_{α_i}
-```
+$$
+\begin{aligned}
+s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N} = y_{\text{test}}]}{N} \\
+s_{\alpha_i} &= s_{\alpha_{i+1}} + \bigl(\mathbf{1}[y_{\alpha_i}=y_{\text{test}}] - \mathbf{1}[y_{\alpha_{i+1}}=y_{\text{test}}]\bigr)\,\frac{\min(K,i)}{K\,i} \\
+\phi_{\alpha_i} &= s_{\alpha_i}
+\end{aligned}
+$$
 
 No binomial coefficients appear, so overflow at `N = 10^6` is structurally impossible. The recurrence is evaluated as one reverse cumulative sum per query batch — `O(M·N log N)` time, `O(N·B)` memory for batch `B`.
 
@@ -96,9 +98,9 @@ Multi-dataset registry mapping `datasetId → {merkleRoot, owner, updatedAt, cha
 
 Proportional payout contract:
 
-```
-payout = totalPool × shapleyBps / totalShapleyBps
-```
+$$
+\text{payout} = \text{totalPool} \times \frac{\text{shapleyBps}}{\text{totalShapleyBps}}
+$$
 
 Where `totalShapleyBps = 10,000` (guaranteed by the Largest Remainder Method). Contributors call:
 
@@ -112,11 +114,13 @@ The contract verifies the Merkle proof against the committed root, marks the con
 
 Floating-point Shapley values cannot be sent on-chain. dshap normalizes them to exact integer basis points summing to 10,000:
 
-```
-raw_i = φ'_i / Σφ' × 10,000
-bps_i = floor(raw_i)
-dust  = 10,000 − Σ bps_i
-```
+$$
+\begin{aligned}
+\text{raw}_i &= \frac{\phi'_i}{\sum_j \phi'_j} \times 10{,}000 \\
+\text{bps}_i &= \left\lfloor \text{raw}_i \right\rfloor \\
+\text{dust} &= 10{,}000 - \sum_i \text{bps}_i
+\end{aligned}
+$$
 
 Dust is distributed one point at a time to the largest fractional remainders, ties broken by contributor ID. This eliminates Solidity dust-lock and rounding-revert bugs that plague on-chain revenue splitters.
 

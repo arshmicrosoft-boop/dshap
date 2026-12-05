@@ -91,47 +91,52 @@ dshap/
 <details>
 <summary><b>Exact KNN-Shapley in O(M·N log N)</b></summary>
 
-Utility (Jia et al. 2019, eq. 5), with `K` fixed:
+Utility (Jia et al. 2019, eq. 5), with $K$ fixed:
 
-```text
-nu(S) = (1/K) * sum_{k=1}^{min(K,|S|)} 1[ y_{alpha_k(S)} = y_test ]
-```
+$$
+\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,|S|)} \mathbf{1}\!\left[\, y_{\alpha_k(S)} = y_{\text{test}} \,\right]
+$$
 
-Because the denominator is `K` unconditionally, marginal contributions telescope into a backward recurrence over the sorted neighbour list:
+Because the denominator is $K$ unconditionally, marginal contributions telescope into a backward recurrence over the sorted neighbour list:
 
-```text
-s_{alpha_N} = 1[y_{alpha_N}=y_test] / N
-s_{alpha_i} = s_{alpha_{i+1}}
-            + (1[y_{alpha_i}=y_test] - 1[y_{alpha_{i+1}}=y_test]) * min(K,i) / (K*i)
-```
+$$
+\begin{aligned}
+s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N}=y_{\text{test}}]}{N} \\
+s_{\alpha_i} &= s_{\alpha_{i+1}} + \bigl(\mathbf{1}[y_{\alpha_i}=y_{\text{test}}] - \mathbf{1}[y_{\alpha_{i+1}}=y_{\text{test}}]\bigr)\,\frac{\min(K,i)}{K\,i}
+\end{aligned}
+$$
 
-Efficiency holds: `sum_i phi_i = nu(full) - nu(empty)`. The `N < K` branch uses the additive closed form `phi_i = 1[y_i=y_test]/K`. No binomial coefficients, so no overflow at `N = 10^6`. Cost: one sort `O(N log N)` plus one `cumsum` per query → `O(M·N log N)`.
+Efficiency holds: $\sum_i \phi_i = \nu(\text{full}) - \nu(\emptyset)$. The $N < K$ branch uses the additive closed form $\phi_i = \mathbf{1}[y_i=y_{\text{test}}]/K$. No binomial coefficients, so no overflow at $N = 10^6$. Cost: one sort $O(N \log N)$ plus one cumulative sum per query → $O(M \cdot N \log N)$.
 
 </details>
 
 <details>
 <summary><b>RFC 6962 Merkle inclusion soundness</b></summary>
 
-```text
-leaf(row)  = SHA256(0x00 || row_sha256)
-node(l, r) = SHA256(0x01 || l || r)
-```
+$$
+\begin{aligned}
+\operatorname{leaf}(\text{row}) &= \mathrm{SHA256}\!\left(0x00 \,\|\, \text{row\_sha256}\right) \\
+\operatorname{node}(l, r) &= \mathrm{SHA256}\!\left(0x01 \,\|\, l \,\|\, r\right)
+\end{aligned}
+$$
 
-The tree splits at the largest power of two below the leaf count, matching RFC 6962 §2.1. A proof is the sibling path of length `ceil(log2 N)`; verification recomputes `root'` bottom-up and accepts iff `root' == root`. Forging a proof requires a SHA-256 second preimage. The `0x00`/`0x01` prefixes domain-separate leaves from internal nodes, preventing leaf-as-node confusion. The Rust root is bit-identical to Python `dshap.manifest.merkle_root`.
+The tree splits at the largest power of two below the leaf count, matching RFC 6962 §2.1. A proof is the sibling path of length $\lceil \log_2 N \rceil$; verification recomputes $\text{root}'$ bottom-up and accepts iff $\text{root}' = \text{root}$. Forging a proof requires a SHA-256 second preimage. The `0x00`/`0x01` prefixes domain-separate leaves from internal nodes, preventing leaf-as-node confusion. The Rust root is bit-identical to Python `dshap.manifest.merkle_root`.
 
 </details>
 
 <details>
 <summary><b>Hamilton apportionment with no dust lock</b></summary>
 
-Raw values `phi_i >= 0` are scaled and floored to integer basis points:
+Raw values $\phi_i \ge 0$ are scaled and floored to integer basis points:
 
-```text
-q_i = floor(phi_i * 10000 / sum(phi))
-r_i = (phi_i * 10000) mod sum(phi)
-```
+$$
+\begin{aligned}
+q_i &= \left\lfloor \frac{\phi_i \cdot 10000}{\sum_j \phi_j} \right\rfloor \\
+r_i &= (\phi_i \cdot 10000) \bmod \sum_j \phi_j
+\end{aligned}
+$$
 
-Dust `10000 - sum(q_i)` is awarded one point at a time to the largest remainders (ties by index). Since `sum(q_i) <= 10000` and each `r_i < sum(phi)`, the loop terminates with `sum = 10000` exactly. No wei is locked; error per contributor is at most one basis point.
+Dust $10000 - \sum_i q_i$ is awarded one point at a time to the largest remainders (ties by index). Since $\sum_i q_i \le 10000$ and each $r_i < \sum_j \phi_j$, the loop terminates with a total of exactly $10000$. No wei is locked; error per contributor is at most one basis point.
 
 </details>
 
@@ -156,7 +161,9 @@ Dust `10000 - sum(q_i)` is awarded one point at a time to the largest remainders
 cargo test --workspace                    # 42 Rust tests
 cargo clippy -p dshap-core -- -D warnings # lint gate
 python -m pytest                          # 189 Python tests
-cd contracts && forge test --fuzz-runs 10000
+cd contracts
+forge install OpenZeppelin/openzeppelin-contracts@v5.0.0 --no-git
+forge test --fuzz-runs 10000              # 15 Foundry tests
 ```
 
 ## Documentation
@@ -172,6 +179,7 @@ cd contracts && forge test --fuzz-runs 10000
 - [x] Rust core: RFC 6962 Merkle, exact KNN-Shapley, streaming ingest
 - [x] PyO3 bindings (`dshap_python`) with bit-compatible roots
 - [x] Solidity escrow + Foundry tests (incl. fuzz invariants)
+- [x] Deploy script validated end-to-end on local Anvil (chain 31337)
 - [x] Byte-windowed streaming: 64 MiB window, `O(log N)` state
 - [x] Criterion suite + end-to-end benchmark (10 GiB → 33.6 s)
 - [x] Noir ZK anonymous claims with Poseidon nullifiers

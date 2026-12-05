@@ -23,6 +23,8 @@ import "./VerifiableDataEscrow.sol";
  *   leaf = keccak256(abi.encode(contributor, datasetId, shapleyBps))
  */
 contract DatasetRegistry is Ownable {
+    constructor() Ownable(msg.sender) {}
+
     struct Dataset {
         bytes32 merkleRoot;
         address owner;

@@ -12,21 +12,21 @@ function**, never assumed to be zero.
 
 ## 2. Shapley value
 
-```
-phi_i = (1/n) * sum_{S subseteq D \ {i}} (nu(S + i) - nu(S)) / C(n-1, |S|)
-```
+$$
+\phi_i = \frac{1}{n} \sum_{S \subseteq D \setminus \{i\}} \frac{\nu(S \cup \{i\}) - \nu(S)}{\binom{n-1}{|S|}}
+$$
 
 Equivalently, with coalition weights `w(s) = s!(n-1-s)!/n! = 1/(n C(n-1, s))`:
 
-```
-phi_i = sum_{S subseteq D \ {i}} w(|S|) * (nu(S + i) - nu(S))
-```
+$$
+\phi_i = \sum_{S \subseteq D \setminus \{i\}} w(|S|)\,\bigl(\nu(S \cup \{i\}) - \nu(S)\bigr)
+$$
 
 And equivalently again, as an average over uniformly random orderings:
 
-```
-phi_i = E_pi[ nu(prefix_pi(i)) - nu(prefix_pi(i) - {i}) ]
-```
+$$
+\phi_i = \mathbb{E}_{\pi}\!\left[\nu(\text{prefix}_{\pi}(i)) - \nu(\text{prefix}_{\pi}(i) \setminus \{i\})\right]
+$$
 
 `exact.py` implements the second form; `tests/test_axioms.py` checks it against
 the third. Two formulas, one answer, or the test fails.
@@ -73,11 +73,13 @@ memory is `O(n)` rather than `O(T n)`.
 Algorithm 2 of Ghorbani & Zou (2019). Replace "train on the subset" with a
 single gradient step per added point:
 
-```
-theta_0 ~ random
-theta_j = theta_{j-1} - alpha * grad L(pi[j]; theta_{j-1})
-phi_{pi[j]} += V(theta_j) - V(theta_{j-1})
-```
+$$
+\begin{aligned}
+\theta_0 &\sim \text{random} \\
+\theta_j &= \theta_{j-1} - \alpha \,\nabla L(\pi[j]; \theta_{j-1}) \\
+\phi_{\pi[j]} &\mathrel{+}= V(\theta_j) - V(\theta_{j-1})
+\end{aligned}
+$$
 
 Two biases, both worth stating plainly:
 
@@ -94,9 +96,9 @@ G-Shapley is a cheap column in a benchmark. It is not a substitute for TMC.
 Implemented in `dshap.knn`. For a single query `x_test` with label `y_test`, the
 utility is
 
-```
-nu(S) = (1/K) * sum_{k=1}^{min(K, |S|)} 1[ y_{alpha_k(S)} = y_test ]
-```
+$$
+\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K, |S|)} \mathbf{1}\!\left[\, y_{\alpha_k(S)} = y_{\text{test}} \,\right]
+$$
 
 Note the denominator is **`K`, not `min(K, |S|)`**. Every subset is scored on the
 same scale, which is what lets the marginal differences telescope into a closed
@@ -104,11 +106,12 @@ recurrence.
 
 With training points ordered by distance to the query, `alpha_1` nearest:
 
-```
-s_{alpha_N} = 1[y_{alpha_N} = y_test] / N
-s_{alpha_i} = s_{alpha_{i+1}}
-            + (1[y_{alpha_i} = y_test] - 1[y_{alpha_{i+1}} = y_test]) / K * min(K, i)/i
-```
+$$
+\begin{aligned}
+s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N} = y_{\text{test}}]}{N} \\
+s_{\alpha_i} &= s_{\alpha_{i+1}} + \frac{\mathbf{1}[y_{\alpha_i} = y_{\text{test}}] - \mathbf{1}[y_{\alpha_{i+1}} = y_{\text{test}}]}{K} \cdot \frac{\min(K, i)}{i}
+\end{aligned}
+$$
 
 No binomial coefficients appear, so overflow at `N = 10^6` is structurally
 impossible. The cost is one sort per query: `O(N log N)`.
@@ -128,9 +131,9 @@ cell), with absolute tolerance `1e-10`:
 When `N < K` no point is ever pushed out of the neighbourhood, `nu` becomes
 additive, and the exact value is the closed form
 
-```
-phi_i = 1[y_i = y_test] / K
-```
+$$
+\phi_i = \frac{\mathbf{1}[y_i = y_{\text{test}}]}{K}
+$$
 
 Using the recurrence there violates efficiency (`N=2, K=3` gives `sum(phi) =
 0.667` against `nu(D) = 0.333`). The implementation branches on `N < K` and a
@@ -140,9 +143,9 @@ test pins both branches.
 
 `KNNShapleyResult.nu_full` is the measured full-coalition utility,
 
-```
-nu(D) = mean_q (1/K) * sum_{k=1}^{K} 1[ y_{alpha_k(D)} = y_q ],
-```
+$$
+\nu(D) = \operatorname{mean}_q \frac{1}{K} \sum_{k=1}^{K} \mathbf{1}\!\left[\, y_{\alpha_k(D)} = y_q \,\right]
+$$
 
 with `nu(()) = 0` stated rather than inferred. The reported efficiency residual is
 `|sum(phi) - nu_full|`. It is computed, not assumed: a hardcoded `0.0` would be a
@@ -196,10 +199,12 @@ can never produce an empty dataset.
 
 The report records the effective threshold and two quantities:
 
-```
-value_removed   = Σ_{i removed} φ_i
-value_recovered = Σ_{i removed} max(−φ_i, 0)
-```
+$$
+\begin{aligned}
+\text{value\_removed} &= \sum_{i \in \text{removed}} \phi_i \\
+\text{value\_recovered} &= \sum_{i \in \text{removed}} \max(-\phi_i, 0)
+\end{aligned}
+$$
 
 `value_removed` is signed; `value_recovered` is the non-negative contribution the
 removed rows were suppressing. Neither quantity is a retrained accuracy claim.

@@ -307,9 +307,7 @@ mod tests {
     use super::*;
 
     fn make_leaves(n: usize) -> Vec<String> {
-        (0..n)
-            .map(|i| format!("{:064x}", i))
-            .collect()
+        (0..n).map(|i| format!("{:064x}", i)).collect()
     }
 
     #[test]

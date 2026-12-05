@@ -71,7 +71,10 @@ mod tests {
     fn stream_lines_splits_correctly() {
         // Verify the line-splitting logic directly on byte slices.
         let data = b"alpha\nbeta\ngamma\n";
-        let lines: Vec<&[u8]> = data.split(|&b| b == b'\n').filter(|l| !l.is_empty()).collect();
+        let lines: Vec<&[u8]> = data
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0], b"alpha");
         assert_eq!(lines[1], b"beta");

@@ -9,7 +9,7 @@
 //! valuation output into on-chain-executable parameters.
 
 use crate::error::{DshapCoreError, Result};
-use crate::provenance::stream::{keccak_merkle_root, keccak_merkle_proof};
+use crate::provenance::stream::{keccak_merkle_proof, keccak_merkle_root};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -209,11 +209,8 @@ pub fn build_escrow_plan(
     let mut leaves: Vec<String> = Vec::with_capacity(normalized.len());
     let mut entry_map: BTreeMap<String, (u128, String)> = BTreeMap::new(); // contributor -> (bps, row_sha256)
     for entry in &normalized {
-        let leaf_hash = keccak256_abi_encode(
-            &entry.contributor,
-            &dataset_id_bytes32,
-            entry.shapley_bps,
-        );
+        let leaf_hash =
+            keccak256_abi_encode(&entry.contributor, &dataset_id_bytes32, entry.shapley_bps);
         leaves.push(leaf_hash.clone());
         entry_map.insert(
             entry.contributor.clone(),
@@ -226,11 +223,8 @@ pub fn build_escrow_plan(
     // Build proofs for each entry.
     let mut entries_with_proof: Vec<PayoutEntryWithProof> = Vec::with_capacity(normalized.len());
     for entry in &normalized {
-        let leaf_hash = keccak256_abi_encode(
-            &entry.contributor,
-            &dataset_id_bytes32,
-            entry.shapley_bps,
-        );
+        let leaf_hash =
+            keccak256_abi_encode(&entry.contributor, &dataset_id_bytes32, entry.shapley_bps);
         let index = leaves
             .iter()
             .position(|l| l == &leaf_hash)
@@ -274,11 +268,7 @@ pub fn build_escrow_plan(
 }
 
 /// Normalize raw bps to exactly `target_bps` using largest remainder.
-fn normalize_bps(
-    entries: &[PayoutEntry],
-    total_raw: u128,
-    target_bps: u128,
-) -> Vec<PayoutEntry> {
+fn normalize_bps(entries: &[PayoutEntry], total_raw: u128, target_bps: u128) -> Vec<PayoutEntry> {
     if total_raw == 0 {
         // Equal split fallback.
         let n = entries.len();
@@ -309,9 +299,7 @@ fn normalize_bps(
     let mut dust = target_bps.saturating_sub(sum);
 
     // Sort by remainder descending, tie-break by index.
-    raw.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
-    });
+    raw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
 
     let mut result = entries.to_vec();
     let n = result.len();
@@ -387,9 +375,7 @@ pub fn normalize_to_basis_points(
     let sum: u128 = raw.iter().map(|(r, _, _)| r).sum();
     let mut dust = target_bps.saturating_sub(sum);
 
-    raw.sort_by(|a, b| {
-        b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
-    });
+    raw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
 
     let mut result = vec![0u128; raw_values.len()];
     for (raw_bps, _, idx) in &raw {

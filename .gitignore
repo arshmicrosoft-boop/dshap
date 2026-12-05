@@ -45,3 +45,9 @@ tmp_check*
 
 # playwright mcp artifacts
 .playwright-mcp/
+
+# foundry artifacts and dependencies (fetched, not vendored)
+contracts/lib/
+contracts/out/
+contracts/cache/
+contracts/broadcast/

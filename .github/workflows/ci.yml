@@ -44,6 +44,9 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
+      - name: Install OpenZeppelin contracts
+        working-directory: ./contracts
+        run: forge install OpenZeppelin/openzeppelin-contracts@v5.0.0 --no-git
       - name: Run Foundry Unit & Invariant Fuzz Suite
         working-directory: ./contracts
         run: forge test -vvv --fuzz-runs 10000

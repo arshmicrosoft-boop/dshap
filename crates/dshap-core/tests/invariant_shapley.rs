@@ -38,10 +38,20 @@ fn test_efficiency_invariant() {
     }
 
     let result = knn_shapley(
-        &train, &train_labels, n, dim,
-        &queries, &query_labels, m, dim,
-        k, None, None, 0,
-    ).unwrap();
+        &train,
+        &train_labels,
+        n,
+        dim,
+        &queries,
+        &query_labels,
+        m,
+        dim,
+        k,
+        None,
+        None,
+        0,
+    )
+    .unwrap();
 
     let phi_sum: f64 = result.phi.iter().sum();
     let expected = result.nu_full - 0.0; // nu_empty = 0 for KNN
@@ -80,10 +90,20 @@ fn test_symmetric_players_invariant() {
     let query_labels = vec![0i64, 0];
 
     let result = knn_shapley(
-        &train, &train_labels, n, dim,
-        &queries, &query_labels, m, dim,
-        k, None, None, 0,
-    ).unwrap();
+        &train,
+        &train_labels,
+        n,
+        dim,
+        &queries,
+        &query_labels,
+        m,
+        dim,
+        k,
+        None,
+        None,
+        0,
+    )
+    .unwrap();
 
     assert!(
         (result.phi[0] - result.phi[1]).abs() < 1e-12,
@@ -117,10 +137,20 @@ fn test_knn_monotonicity_invariant() {
     let query_labels = vec![0i64, 0];
 
     let result = knn_shapley(
-        &train, &train_labels, n, dim,
-        &queries, &query_labels, m, dim,
-        k, None, None, 0,
-    ).unwrap();
+        &train,
+        &train_labels,
+        n,
+        dim,
+        &queries,
+        &query_labels,
+        m,
+        dim,
+        k,
+        None,
+        None,
+        0,
+    )
+    .unwrap();
 
     assert!(
         (result.phi[0] - result.phi[1]).abs() < 1e-12,
@@ -147,8 +177,7 @@ fn test_hamilton_apportionment_exact_10000() {
         let bps = normalize_to_basis_points(raw, 10_000).unwrap();
         let sum_bps: u128 = bps.iter().sum();
         assert_eq!(
-            sum_bps,
-            10_000,
+            sum_bps, 10_000,
             "Hamilton apportionment drifted from 10,000 bps for input {:?}",
             raw
         );

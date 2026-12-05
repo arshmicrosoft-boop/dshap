@@ -150,7 +150,7 @@ fn test_fuzz_streaming_mixed_hostile() {
     let _ = std::fs::remove_file(&path);
     let data: Vec<Vec<u8>> = vec![
         vec![b'a', b'b', b'c'],
-        vec![0u8, 1u8, 2u8], // null bytes
+        vec![0u8, 1u8, 2u8],    // null bytes
         vec![0xFF, 0xFE, 0xFD], // invalid UTF-8
         vec![b'x', b'y', b'z'],
     ];
