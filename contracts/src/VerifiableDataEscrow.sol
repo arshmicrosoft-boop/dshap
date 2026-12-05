@@ -26,6 +26,8 @@ contract VerifiableDataEscrow {
     IERC20 public immutable rewardToken;
     uint256 public immutable totalPool;
     uint256 public immutable totalShapleyBps;
+    /// @dev Deployer, authorized to sweep unclaimed rewards.
+    address public immutable owner;
 
     mapping(address => bool) public hasClaimed;
 
@@ -55,6 +57,7 @@ contract VerifiableDataEscrow {
         rewardToken = IERC20(_token);
         totalPool = _totalPool;
         totalShapleyBps = _totalShapleyBps;
+        owner = msg.sender;
     }
 
     /**
@@ -73,7 +76,7 @@ contract VerifiableDataEscrow {
      * @dev Claim a proportional reward using a Merkle inclusion proof.
      * @param proof          Merkle inclusion proof for the contributor's leaf
      * @param contributor    The contributor's address
-     * @param datasetId      Dataset identifier (must match constructor)
+     * @param datasetIdParam Dataset identifier (must match constructor)
      * @param shapleyBps     Contributor's Shapley value in basis points
      */
     function claim(
@@ -112,15 +115,18 @@ contract VerifiableDataEscrow {
     }
 
     /**
-     * @dev Withdraw unclaimed tokens (callable by dataset owner after deadline).
-     * This is a safety valve for unclaimed rewards.
+     * @dev Withdraw unclaimed tokens. Restricted to the deployer so escrowed
+     * rewards cannot be drained by an arbitrary caller.
      */
     function withdrawUnclaimed() external {
+        require(msg.sender == owner, "not owner");
+        uint256 balance = rewardToken.balanceOf(address(this));
+        require(balance > 0, "nothing to withdraw");
         require(
-            rewardToken.transfer(msg.sender, rewardToken.balanceOf(address(this))),
+            rewardToken.transfer(msg.sender, balance),
             "token transfer failed"
         );
-        emit Withdraw(msg.sender, rewardToken.balanceOf(address(this)));
+        emit Withdraw(msg.sender, balance);
     }
 
     /**
@@ -130,7 +136,7 @@ contract VerifiableDataEscrow {
         address contributor,
         bytes32 datasetIdParam,
         uint256 shapleyBps
-    ) public view returns (bytes32) {
+    ) public pure returns (bytes32) {
         return keccak256(abi.encode(contributor, datasetIdParam, shapleyBps));
     }
 }

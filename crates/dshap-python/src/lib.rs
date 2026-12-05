@@ -8,9 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use dshap_core::{
-    hash, ingest, knn, merkle, provenance, DshapCoreError, MerkleTree,
-};
+use dshap_core::{DshapCoreError, MerkleTree, hash, ingest, knn, merkle, provenance};
 
 /// Helper: convert any DshapCoreError into a PyValueError.
 fn core_err_to_py(err: DshapCoreError) -> PyErr {
@@ -155,10 +153,7 @@ fn compute_merkle_root(row_hashes: Bound<'_, PyList>) -> PyResult<String> {
 
 /// Generate a Merkle inclusion proof for the row at `index`.
 #[pyfunction]
-fn generate_merkle_proof(
-    row_hashes: Bound<'_, PyList>,
-    index: usize,
-) -> PyResult<PyMerkleProof> {
+fn generate_merkle_proof(row_hashes: Bound<'_, PyList>, index: usize) -> PyResult<PyMerkleProof> {
     let hashes: Vec<String> = row_hashes
         .iter()
         .map(|item| {
@@ -266,9 +261,18 @@ fn knn_shapley_py(
     seed: u64,
 ) -> PyResult<PyKNNShapleyResult> {
     let result = knn::knn_shapley(
-        &train, &train_labels, n, dim,
-        &queries, &query_labels, m, query_dim,
-        k, query_batch_size, max_queries, seed,
+        &train,
+        &train_labels,
+        n,
+        dim,
+        &queries,
+        &query_labels,
+        m,
+        query_dim,
+        k,
+        query_batch_size,
+        max_queries,
+        seed,
     )
     .map_err(core_err_to_py)?;
     Ok(PyKNNShapleyResult {
@@ -292,7 +296,11 @@ fn knn_ratio_vector_py(n: usize, k: usize) -> PyResult<Vec<f64>> {
 /// Stream a file with checkpointed Merkle roots.
 /// Returns (final_root_hex, total_record_count).
 #[pyfunction]
-fn streaming_ingest(path: &str, records_per_chunk: usize, solidity_compatible: bool) -> PyResult<(String, u64)> {
+fn streaming_ingest(
+    path: &str,
+    records_per_chunk: usize,
+    solidity_compatible: bool,
+) -> PyResult<(String, u64)> {
     let std_path = std::path::Path::new(path);
     let ck_path_str = format!("{path}.ckpt");
     let ck_path = std::path::Path::new(&ck_path_str);
@@ -301,8 +309,8 @@ fn streaming_ingest(path: &str, records_per_chunk: usize, solidity_compatible: b
         solidity_compatible,
         ..Default::default()
     };
-    let mut ingestor = provenance::StreamIngestor::new(std_path, ck_path, config)
-        .map_err(core_err_to_py)?;
+    let mut ingestor =
+        provenance::StreamIngestor::new(std_path, ck_path, config).map_err(core_err_to_py)?;
     let (root, count) = ingestor.ingest_all(std_path).map_err(core_err_to_py)?;
     Ok((root, count))
 }
@@ -310,23 +318,32 @@ fn streaming_ingest(path: &str, records_per_chunk: usize, solidity_compatible: b
 /// Stream a file in byte-bounded windows (O(1) memory, no OOM on gigabyte files).
 /// Returns total record count. Calls callback per window via the Python side.
 #[pyfunction]
-fn streaming_ingest_windowed(path: &str, window_mb: usize, solidity_compatible: bool) -> PyResult<u64> {
+fn streaming_ingest_windowed(
+    path: &str,
+    window_mb: usize,
+    solidity_compatible: bool,
+) -> PyResult<u64> {
     let std_path = std::path::Path::new(path);
     let window_bytes = window_mb * 1024 * 1024;
     let use_keccak = solidity_compatible;
 
     let mut total = 0u64;
     if use_keccak {
-        let result = provenance::stream_file_byte_bounded(std_path, Some(window_bytes), |_idx, _hashes| {
-            total += _hashes.len() as u64;
-            Ok(())
-        });
+        let result =
+            provenance::stream_file_byte_bounded(std_path, Some(window_bytes), |_idx, _hashes| {
+                total += _hashes.len() as u64;
+                Ok(())
+            });
         result.map_err(core_err_to_py)?;
     } else {
-        let result = provenance::stream_file_byte_bounded_sha256(std_path, Some(window_bytes), |_idx, _hashes| {
-            total += _hashes.len() as u64;
-            Ok(())
-        });
+        let result = provenance::stream_file_byte_bounded_sha256(
+            std_path,
+            Some(window_bytes),
+            |_idx, _hashes| {
+                total += _hashes.len() as u64;
+                Ok(())
+            },
+        );
         result.map_err(core_err_to_py)?;
     }
     Ok(total)

@@ -20,7 +20,7 @@ contract DeployRegistry is Script {
 
         DatasetRegistry registry = new DatasetRegistry();
 
-        console.log("Deployer:", address(this));
+        console.log("Deployer:", vm.addr(deployerPrivateKey));
         console.log("DatasetRegistry deployed at:", address(registry));
 
         vm.stopBroadcast();

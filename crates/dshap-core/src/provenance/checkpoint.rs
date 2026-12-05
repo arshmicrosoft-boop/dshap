@@ -70,7 +70,7 @@ impl ProvenanceCheckpoint {
                 Err(e) => {
                     return Err(DshapCoreError::Ingestion(format!(
                         "checkpoint read error: {e}"
-                    )))
+                    )));
                 }
             }
             let len = u64::from_le_bytes(len_buf) as usize;

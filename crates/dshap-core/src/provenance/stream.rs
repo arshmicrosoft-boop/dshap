@@ -7,7 +7,7 @@
 
 use crate::error::{DshapCoreError, Result};
 use crate::hash::sha256;
-use crate::merkle::{merkle_root, merkle_proof, MerkleProofStep};
+use crate::merkle::{MerkleProofStep, merkle_proof, merkle_root};
 use crate::provenance::checkpoint::{CheckpointedRoot, ProvenanceCheckpoint};
 use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};
@@ -72,10 +72,7 @@ impl StreamIngestor {
         let checkpoint = ProvenanceCheckpoint::open(checkpoint_path)?;
 
         let last = checkpoint.last()?;
-        let running_leaf_count = last
-            .as_ref()
-            .map(|r| r.record_count)
-            .unwrap_or(0);
+        let running_leaf_count = last.as_ref().map(|r| r.record_count).unwrap_or(0);
 
         Ok(Self {
             config,
@@ -112,16 +109,15 @@ impl StreamIngestor {
             // Collect one chunk of records_per_chunk lines.
             let _chunk_start = pos;
             let mut records_in_chunk = 0u64;
-            let mut chunk_leaf_hashes: Vec<String> = Vec::with_capacity(self.config.records_per_chunk);
+            let mut chunk_leaf_hashes: Vec<String> =
+                Vec::with_capacity(self.config.records_per_chunk);
 
             while pos < data.len() && records_in_chunk < self.config.records_per_chunk as u64 {
                 // Find end of line.
-                let newline_pos = data[pos..]
-                    .iter()
-                    .position(|&b| b == b'\n');
+                let newline_pos = data[pos..].iter().position(|&b| b == b'\n');
                 let line_end = match newline_pos {
                     Some(n) => pos + n + 1, // include newline
-                    None => data.len(),      // last line, no trailing newline
+                    None => data.len(),     // last line, no trailing newline
                 };
                 let line = &data[pos..line_end];
                 if !line.is_empty() && line != b"\n" {
@@ -319,10 +315,7 @@ fn keccak256_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Recursively build keccak256 proof steps.
-fn keccak_merkle_proof_steps(
-    leaves: &[[u8; 32]],
-    index: usize,
-) -> Result<Vec<(String, String)>> {
+fn keccak_merkle_proof_steps(leaves: &[[u8; 32]], index: usize) -> Result<Vec<(String, String)>> {
     if leaves.len() == 1 {
         return Ok(Vec::new());
     }
@@ -422,8 +415,7 @@ mod tests {
         let ck_path2 = test_ck_path("keccak_sha");
         let _ = std::fs::remove_file(&ck_path2);
         // Re-create with new checkpoint path.
-        let mut ingestor_sha =
-            StreamIngestor::new(&source, &ck_path2, config_sha).unwrap();
+        let mut ingestor_sha = StreamIngestor::new(&source, &ck_path2, config_sha).unwrap();
         let (root_sha, _) = ingestor_sha.ingest_all(&source).unwrap();
         assert_ne!(root, root_sha);
 

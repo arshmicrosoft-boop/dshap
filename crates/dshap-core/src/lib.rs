@@ -12,18 +12,17 @@
 
 pub mod error;
 pub mod hash;
-pub mod merkle;
-pub mod knn;
 pub mod ingest;
+pub mod knn;
+pub mod merkle;
 pub mod provenance;
 
 pub use error::{DshapCoreError, Result};
-pub use merkle::{MerkleTree, MerkleProof, MerkleAccumulator, merkle_root, verify_inclusion};
-pub use knn::{knn_shapley, KNNShapleyResult, knn_ratio_vector};
-pub use ingest::{stream_lines, DatasetChunk};
+pub use ingest::{DatasetChunk, stream_lines};
+pub use knn::{KNNShapleyResult, knn_ratio_vector, knn_shapley};
+pub use merkle::{MerkleAccumulator, MerkleProof, MerkleTree, merkle_root, verify_inclusion};
 pub use provenance::{
-    build_escrow_plan, StreamIngestor, IngestConfig, ChunkCommit, ProvenanceCheckpoint,
-    CheckpointedRoot, EscrowPlan, PayoutEntryWithProof,
+    CheckpointedRoot, ChunkCommit, DEFAULT_WINDOW_BYTES, EscrowPlan, IngestConfig,
+    PayoutEntryWithProof, ProvenanceCheckpoint, StreamIngestor, build_escrow_plan,
     stream_file_byte_bounded, stream_file_byte_bounded_sha256, stream_merkle_root,
-    DEFAULT_WINDOW_BYTES,
 };

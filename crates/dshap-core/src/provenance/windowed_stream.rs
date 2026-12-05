@@ -91,10 +91,7 @@ where
 
         let record_count = lines.len();
         if record_count > 0 {
-            let hashes: Vec<[u8; 32]> = lines
-                .par_iter()
-                .map(|line| blake3(line))
-                .collect();
+            let hashes: Vec<[u8; 32]> = lines.par_iter().map(|line| blake3(line)).collect();
 
             on_chunk_hashes(chunk_idx, hashes)?;
             total_records += record_count;
@@ -171,10 +168,7 @@ where
         let record_count = lines.len();
         if record_count > 0 {
             use crate::hash::sha256;
-            let hashes: Vec<[u8; 32]> = lines
-                .par_iter()
-                .map(|line| sha256(line))
-                .collect();
+            let hashes: Vec<[u8; 32]> = lines.par_iter().map(|line| sha256(line)).collect();
 
             on_chunk_hashes(chunk_idx, hashes)?;
             total_records += record_count;
@@ -201,7 +195,7 @@ pub fn stream_merkle_root(
     path: &Path,
     window_size: Option<usize>,
 ) -> crate::error::Result<(String, usize)> {
-    use crate::merkle::{leaf_hash_from_row, MerkleAccumulator};
+    use crate::merkle::{MerkleAccumulator, leaf_hash_from_row};
 
     let mut acc = MerkleAccumulator::new();
     let total = stream_file_byte_bounded_sha256(path, window_size, |_idx, hashes| {

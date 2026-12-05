@@ -42,17 +42,11 @@ pub fn knn_ratio_vector(n: usize, k: usize) -> Result<Vec<f64>> {
         return Ok(Vec::new());
     }
     let kf = k as f64;
-    Ok((1..n)
-        .map(|i| kf.min(i as f64) / (i as f64) / kf)
-        .collect())
+    Ok((1..n).map(|i| kf.min(i as f64) / (i as f64) / kf).collect())
 }
 
 /// Closed form for `N < K`: every row is always a neighbour.
-fn additive_shapley(
-    train_labels: &[i64],
-    query_labels: &[i64],
-    k: usize,
-) -> Vec<f64> {
+fn additive_shapley(train_labels: &[i64], query_labels: &[i64], k: usize) -> Vec<f64> {
     let n = train_labels.len();
     let n_queries = query_labels.len();
     let mut phi = vec![0.0f64; n];
@@ -60,8 +54,7 @@ fn additive_shapley(
     let nqf = n_queries as f64;
     // For each distinct query label, add (count / (n_queries * k)) to all
     // training rows with that label.
-    let mut label_counts: std::collections::HashMap<i64, f64> =
-        std::collections::HashMap::new();
+    let mut label_counts: std::collections::HashMap<i64, f64> = std::collections::HashMap::new();
     for &ql in query_labels {
         *label_counts.entry(ql).or_insert(0.0) += 1.0;
     }
@@ -205,19 +198,13 @@ pub fn knn_shapley(
         let mut order = Array2::<usize>::zeros((n, stop - start));
         for qi in 0..(stop - start) {
             let mut col_indices: Vec<usize> = (0..n).collect();
-            col_indices.sort_by(|&a, &b| {
-                distance[[a, qi]]
-                    .partial_cmp(&distance[[b, qi]])
-                    .unwrap()
-            });
+            col_indices
+                .sort_by(|&a, &b| distance[[a, qi]].partial_cmp(&distance[[b, qi]]).unwrap());
             for (ni, &idx) in col_indices.iter().enumerate() {
                 order[[ni, qi]] = idx;
             }
         }
-        let order32: Vec<i32> = order
-            .iter()
-            .map(|&v| v as i32)
-            .collect::<Vec<_>>();
+        let order32: Vec<i32> = order.iter().map(|&v| v as i32).collect::<Vec<_>>();
 
         // Indicators: 1 if neighbour label matches query label.
         // indicators shape (n, batch)
@@ -253,9 +240,8 @@ pub fn knn_shapley(
         }
 
         // difference = indicators[:-1] - indicators[1:]   (shape: n-1, batch)
-        let mut difference =
-            indicators.slice(ndarray::s![0..n - 1, ..]).to_owned()
-                - indicators.slice(ndarray::s![1..n, ..]).to_owned();
+        let mut difference = indicators.slice(ndarray::s![0..n - 1, ..]).to_owned()
+            - indicators.slice(ndarray::s![1..n, ..]).to_owned();
 
         // difference *= ratios[:, None]
         for (pi, &r) in ratios.iter().enumerate() {
@@ -330,9 +316,7 @@ impl SmallRng {
 
     fn next(&mut self) -> u64 {
         let old = self.state;
-        self.state = old
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(self.inc);
+        self.state = old.wrapping_mul(6364136223846793005).wrapping_add(self.inc);
         let xorshifted = ((old >> 18) ^ old) >> 27;
         let rot = old >> 59;
         xorshifted.rotate_right(rot as u32)
@@ -365,11 +349,20 @@ mod tests {
         let queries = vec![0.0f64; 4]; // 2 queries, dim=2
         let query_labels = vec![0, 1];
         let result = knn_shapley(
-            &train, &train_labels, 3, 2,
-            &queries, &query_labels, 2, 2,
+            &train,
+            &train_labels,
+            3,
+            2,
+            &queries,
+            &query_labels,
+            2,
+            2,
             9, // k > n
-            None, None, 0,
-        ).unwrap();
+            None,
+            None,
+            0,
+        )
+        .unwrap();
         assert_eq!(result.branch, "additive");
         // additive: weight = count(query_label) / (n_queries * k)
         // label 0: count=1 → 1/(2*9) = 1/18; rows 0, 2 match

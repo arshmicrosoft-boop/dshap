@@ -10,7 +10,7 @@
 //! - `stream_merkle_root` is the end-to-end provenance path: mmap -> bounded
 //!   windows -> rayon SHA-256 -> O(log N) RFC 6962 accumulator.
 
-use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use dshap_core::hash::blake3_hex;
 use dshap_core::knn::knn_shapley;
 use dshap_core::merkle::merkle_root;

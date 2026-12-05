@@ -2,7 +2,7 @@
 pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
-import "@openzeppelin/contracts/token/ERC20/MockERC20.sol";
+import "./mocks/MockERC20.sol";
 import "../src/VerifiableDataEscrow.sol";
 
 contract VerifiableDataEscrowTest is Test {
@@ -28,13 +28,13 @@ contract VerifiableDataEscrowTest is Test {
         token = new MockERC20("Test Token", "TST", 18);
         token.mint(owner, totalPool);
 
-        // Build a 2-leaf Merkle tree
+        // Build a 2-leaf Merkle tree (OpenZeppelin sorts each pair).
         leafA = keccak256(abi.encode(contributorA, datasetId, 6000));
         leafB = keccak256(abi.encode(contributorB, datasetId, 4000));
-        bytes32 root = MerkleTree.computeRoot([leafA, leafB]);
+        bytes32 root = computeRoot([leafA, leafB]);
 
-        proofA = MerkleTree.getProof([leafA, leafB], leafA);
-        proofB = MerkleTree.getProof([leafA, leafB], leafB);
+        proofA = getProof([leafA, leafB], leafA);
+        proofB = getProof([leafA, leafB], leafB);
 
         escrow = new VerifiableDataEscrow(
             root,
@@ -44,10 +44,11 @@ contract VerifiableDataEscrowTest is Test {
             totalShapleyBps
         );
 
-        // Deposit the full pool
-        vm.prank(owner);
+        // Deposit the full pool as the owner (approve and deposit in one prank).
+        vm.startPrank(owner);
         token.approve(address(escrow), totalPool);
         escrow.deposit(totalPool);
+        vm.stopPrank();
     }
 
     function test_contributorA_claims_proportionally() public {
@@ -100,31 +101,24 @@ contract VerifiableDataEscrowTest is Test {
         escrow.claim(proofA, contributorA, datasetId, 0);
     }
 
-    // Merkle tree helper (minimal implementation for testing)
-    library MerkleTree {
-        function computeRoot(bytes32[] memory leaves) internal pure returns (bytes32) {
-            if (leaves.length == 0) return keccak256(abi.encodePacked());
-            if (leaves.length == 1) return leaves[0];
-            // Simple balanced tree for powers of 2
-            bytes32[] memory level = leaves;
-            while (level.length > 1) {
-                bytes32[] memory next = new bytes32[](level.length / 2);
-                for (uint256 i = 0; i < level.length / 2; i++) {
-                    next[i] = keccak256(abi.encodePacked(level[2 * i], level[2 * i + 1]));
-                }
-                level = next;
-            }
-            return level[0];
-        }
+    // ---- Minimal Merkle helpers (2-leaf trees), OZ-compatible sorted hashing ----
 
-        function getProof(bytes32[] memory leaves, bytes32 target) internal pure returns (bytes32[] memory proof) {
-            // Simplified: only works for 2-leaf trees
-            require(leaves.length == 2, "only 2-leaf trees supported");
-            if (leaves[0] == target) {
-                return new bytes32[](1).push(leaves[1]);
-            } else {
-                return new bytes32[](1).push(leaves[0]);
-            }
-        }
+    function hashPair(bytes32 a, bytes32 b) internal pure returns (bytes32) {
+        return a < b
+            ? keccak256(abi.encodePacked(a, b))
+            : keccak256(abi.encodePacked(b, a));
+    }
+
+    function computeRoot(bytes32[2] memory leaves) internal pure returns (bytes32) {
+        return hashPair(leaves[0], leaves[1]);
+    }
+
+    function getProof(bytes32[2] memory leaves, bytes32 target)
+        internal
+        pure
+        returns (bytes32[] memory proof)
+    {
+        proof = new bytes32[](1);
+        proof[0] = leaves[0] == target ? leaves[1] : leaves[0];
     }
 }

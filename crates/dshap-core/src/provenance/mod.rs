@@ -9,15 +9,15 @@
 //! - `sha256` — for offline verification and the existing Python manifest module
 //! - `keccak256` — for direct Solidity `MerkleProof.verify` compatibility
 
+pub mod bridge;
 pub mod checkpoint;
 pub mod stream;
-pub mod bridge;
 pub mod windowed_stream;
 
-pub use checkpoint::{ProvenanceCheckpoint, CheckpointedRoot};
-pub use stream::{StreamIngestor, IngestConfig, ChunkCommit};
 pub use bridge::{EscrowPlan, PayoutEntryWithProof, build_escrow_plan, normalize_to_basis_points};
+pub use checkpoint::{CheckpointedRoot, ProvenanceCheckpoint};
+pub use stream::{ChunkCommit, IngestConfig, StreamIngestor};
 pub use windowed_stream::{
-    stream_file_byte_bounded, stream_file_byte_bounded_sha256, stream_merkle_root,
-    DEFAULT_WINDOW_BYTES,
+    DEFAULT_WINDOW_BYTES, stream_file_byte_bounded, stream_file_byte_bounded_sha256,
+    stream_merkle_root,
 };

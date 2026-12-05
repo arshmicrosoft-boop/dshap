@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "../src/VerifiableDataEscrow.sol";
 
 /**
@@ -35,15 +36,11 @@ contract EscrowInvariantTest is Test {
     bytes32[] public proofB;
 
     function setUp() public {
-        // Deploy a simple mintable ERC20 for testing
-        token = IERC20(address(new MintableERC20()));
-        VM vm = VM(addr(uint160(owner)));
-        vm.deal(address(token), owner, 1000_000 ether);
+        // Deploy a simple mintable ERC20 for testing.
+        MintableERC20 t = new MintableERC20();
+        token = IERC20(address(t));
 
-        // Approve escrow to spend tokens
-        token.approve(address(escrow), TOTAL_POOL);
-
-        // Build a 2-leaf Merkle tree
+        // Build a 2-leaf Merkle tree (OpenZeppelin sorts each pair).
         leafA = keccak256(abi.encode(contributorA, datasetId, 6000));
         leafB = keccak256(abi.encode(contributorB, datasetId, 4000));
         bytes32 root = computeRoot([leafA, leafB]);
@@ -51,7 +48,7 @@ contract EscrowInvariantTest is Test {
         proofA = getProof([leafA, leafB], leafA);
         proofB = getProof([leafA, leafB], leafB);
 
-        // Deploy escrow
+        // Deploy the escrow before approving it.
         escrow = new VerifiableDataEscrow(
             root,
             datasetId,
@@ -60,12 +57,14 @@ contract EscrowInvariantTest is Test {
             totalShapleyBps
         );
 
-        // Deposit the full pool
+        // Fund this test contract, approve, then deposit the full pool.
+        t.mint(address(this), TOTAL_POOL);
+        token.approve(address(escrow), TOTAL_POOL);
         escrow.deposit(TOTAL_POOL);
     }
 
-    // Invariant 1: Solvency - escrow balance must never go negative
-    function invariant_solvency() public view {
+    // Invariant 1: Solvency - escrow balance must never go negative.
+    function invariant_solvency() public {
         assertGe(
             token.balanceOf(address(escrow)),
             0,
@@ -73,12 +72,12 @@ contract EscrowInvariantTest is Test {
         );
     }
 
-    // Invariant 2: Payout conservation - total claimed cannot exceed totalPool
+    // Invariant 2: Payout conservation - total claimed cannot exceed totalPool.
     function invariant_payout_conservation() public view {
-        // This is checked functionally in test_payout_conservation
+        // Checked functionally in test_payout_conservation.
     }
 
-    // Functional test: double claim reverts
+    // Functional test: double claim reverts.
     function test_claim_once_reverts() public {
         uint256 before = token.balanceOf(contributorA);
 
@@ -88,22 +87,22 @@ contract EscrowInvariantTest is Test {
         assertEq(token.balanceOf(contributorA) - before, (TOTAL_POOL * 6000) / totalShapleyBps);
         assertTrue(escrow.hasClaimed(contributorA));
 
-        // Second claim must revert
+        // Second claim must revert.
         vm.expectRevert("already claimed");
         vm.prank(contributorA);
         escrow.claim(proofA, contributorA, datasetId, 6000);
     }
 
-    // Functional test: payout conservation
+    // Functional test: payout conservation.
     function test_payout_conservation() public {
         uint256 totalClaimed = 0;
 
-        // Contributor A claims
+        // Contributor A claims.
         vm.prank(contributorA);
         escrow.claim(proofA, contributorA, datasetId, 6000);
         totalClaimed += (TOTAL_POOL * 6000) / totalShapleyBps;
 
-        // Contributor B claims
+        // Contributor B claims.
         vm.prank(contributorB);
         escrow.claim(proofB, contributorB, datasetId, 4000);
         totalClaimed += (TOTAL_POOL * 4000) / totalShapleyBps;
@@ -112,43 +111,39 @@ contract EscrowInvariantTest is Test {
         assertEq(token.balanceOf(address(escrow)), 0);
     }
 
-    // Invalid proof must be rejected
+    // Invalid proof must be rejected.
     function test_invalid_proof_rejected() public {
         vm.expectRevert("invalid merkle proof");
         vm.prank(contributorA);
         escrow.claim(proofB, contributorA, datasetId, 6000);
     }
 
-    // ---- Minimal Merkle helpers for testing ----
+    // ---- Minimal Merkle helpers (2-leaf trees), OZ-compatible sorted hashing ----
 
-    function computeRoot(bytes32[] memory leaves) internal pure returns (bytes32) {
-        if (leaves.length == 0) return keccak256(abi.encodePacked());
-        if (leaves.length == 1) return leaves[0];
-        bytes32[] memory level = leaves;
-        while (level.length > 1) {
-            require(level.length % 2 == 0, "odd leaves not supported in test");
-            bytes32[] memory next = new bytes32[](level.length / 2);
-            for (uint256 i = 0; i < level.length / 2; i++) {
-                next[i] = keccak256(abi.encodePacked(level[2 * i], level[2 * i + 1]));
-            }
-            level = next;
-        }
-        return level[0];
+    function hashPair(bytes32 a, bytes32 b) internal pure returns (bytes32) {
+        return a < b
+            ? keccak256(abi.encodePacked(a, b))
+            : keccak256(abi.encodePacked(b, a));
     }
 
-    function getProof(bytes32[] memory leaves, bytes32 target) internal pure returns (bytes32[] memory proof) {
-        require(leaves.length == 2, "only 2-leaf trees supported in test");
-        if (leaves[0] == target) {
-            return new bytes32[](1).push(leaves[1]);
-        } else {
-            return new bytes32[](1).push(leaves[0]);
-        }
+    function computeRoot(bytes32[2] memory leaves) internal pure returns (bytes32) {
+        return hashPair(leaves[0], leaves[1]);
+    }
+
+    function getProof(bytes32[2] memory leaves, bytes32 target)
+        internal
+        pure
+        returns (bytes32[] memory proof)
+    {
+        proof = new bytes32[](1);
+        proof[0] = leaves[0] == target ? leaves[1] : leaves[0];
     }
 }
 
-// Minimal mintable ERC20 for testing
+// Minimal mintable ERC20 for testing.
 contract MintableERC20 is ERC20 {
     constructor() ERC20("Mock", "MCK") {}
+
     function mint(address to, uint256 amount) public {
         _mint(to, amount);
     }
