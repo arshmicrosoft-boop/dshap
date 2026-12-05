@@ -27,22 +27,22 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: "3.11"
+          enable-cache: true
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install Python engine & test dependencies
+      - name: Sync locked environment (reproducible, matches uv.lock)
         run: |
-          pip install maturin pytest numpy scipy scikit-learn fastapi httpx
-          pip install -e .
+          uv sync --frozen --extra api
+          uv pip install maturin
       - name: Build PyO3 extension wheel
-        run: maturin build --release --manifest-path crates/dshap-python/Cargo.toml --out dist
+        run: uv run maturin build --release --manifest-path crates/dshap-python/Cargo.toml --out dist
       - name: Install extension wheel & smoke-test import
         run: |
-          pip install --force-reinstall --no-deps dist/*.whl
-          python -c "import dshap_python; print('dshap_python OK')"
+          uv pip install --force-reinstall --no-deps dist/*.whl
+          uv run python -c "import dshap_python; print('dshap_python OK')"
       - name: Run Pytest
-        run: pytest
+        run: uv run pytest
 
   solidity-foundry-invariants:
     name: Foundry Contracts & Stateful Fuzzing
