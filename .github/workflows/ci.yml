@@ -30,10 +30,11 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
       - name: Sync locked environment (reproducible, matches uv.lock)
         run: |
-          uv sync --frozen --extra api
+          uv sync --frozen --extra api --python 3.12
           uv pip install maturin
       - name: Build PyO3 extension wheel
         run: uv run maturin build --release --manifest-path crates/dshap-python/Cargo.toml --out dist
