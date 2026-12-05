@@ -1,8 +1,8 @@
 [package]
-name = "dshap-zk-claim"
+name = "dshap_zk_claim"
 version = "0.1.0"
+type = "bin"
 description = "Zero-knowledge anonymous claim circuit for dshap VerifiableDataEscrow"
 
 [dependencies]
-# noir std is available by default in nargo
-# poseidon hash is in std::hash::poseidon
+poseidon = { tag = "v0.4.0", git = "https://github.com/noir-lang/poseidon" }

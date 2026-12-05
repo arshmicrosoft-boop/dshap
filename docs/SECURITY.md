@@ -102,6 +102,91 @@ file, so a third party can recompute the same mask. It is not covered by the
 original Merkle manifest; if a payout depends on a pruned set, rebuild a manifest
 over the filtered `values.json` rather than treating the report as a signature.
 
+## 10. ZK claim circuit (Noir)
+
+`zk/src/main.nr` implements the anonymous-claim circuit. What it proves, exactly:
+
+- **Leaf commitment**: `Poseidon(secret, dataset_id, shapley_bps, recipient)` is
+  inside the Merkle root. Because `recipient` is *inside* the leaf, a proof
+  cannot be replayed to redirect payout to a different address — swapping the
+  public `recipient` input changes the reconstructed leaf and fails the Merkle
+  root assertion.
+- **Nullifier**: `Poseidon(secret, dataset_id)` proves one claim per
+  (secret, dataset) pair without revealing identity. It deliberately does NOT
+  include `recipient`; otherwise one secret could claim once per recipient and
+  drain the pool.
+- **Range checks**: `shapley_bps` is constrained to `(0, 10000]` and
+  `recipient` to the uint160 address space, matching the on-chain truncation.
+
+Verification status (Noir v1.0.0): `nargo compile` is clean and `nargo test`
+passes the one end-to-end witness test (`test_claim_flow_happy_path`), which
+exercises nullifier recomputation, the padded 20-level Merkle path, and the
+bounded `shapley_bps` range. No proof has ever been generated against this
+circuit, and it has not been audited. Do not deploy with real value.
+
+What the circuit does **not** prove is considered in the next section.
+
+Note: the nullifier scheme changed at v0.1.0 hardening (the recipient was
+previously an unconstrained public input — a no-op `recipient * recipient` line
+constrained nothing). Any proofs generated against the old circuit are invalid.
+
+## 11. The oracle gap: off-chain valuation
+
+**The honest one-liner: dshap proves *which bytes* were committed, not that the
+Shapley numbers in them are correct.**
+
+The Merkle root binds the manifest: anyone can check that a given
+`shapley_bps` was in the committed set. Nothing binds that number to a correct
+execution of the KNN-Shapley estimator. A dishonest coordinator can commit
+inflated basis points to sybil rows (or to themselves) and the chain will
+happily pay out on the committed numbers.
+
+Mitigations, in increasing order of strength:
+
+1. **Public reproducibility (shipped).** The manifest, the row hashes and the
+   estimator are public; any auditor can recompute the phi values and compare
+   against the committed bps. Misbehavior is *detectable*, not *prevented*.
+2. **Challenge window (partially shipped).** `DatasetRegistry` has a
+   `challengeRoot` / `resolveChallenge` path. Today it is a governance hook
+   only — there is no in-contract verifier of a recomputation. Wiring a
+   challenger that submits one incorrect row's phi with an execution trace and
+   gets the root slashed is the natural next step.
+3. **ZK proof of the backward recurrence.** The O(N log N) KNN ordering and the
+   O(N) backward recurrence can in principle be proven in-circuit, but proving
+   time for real $N$ makes this impractical today. A cheaper target: commit
+   the *sorted neighbor indices and distances* (a Poseidon tree), and prove
+   only the O(K) recurrence over them per contributor. Open problem, tracked
+   in `docs/MATH.md` §embedding space.
+4. **Fraud proofs over the recurrence only.** If row i's neighbor list deviates,
+   reveal it and recompute. O(log N) work per challenge. Not implemented.
+
+Bottom line: until (2) or (3) ships, dshap is an **auditable** system, not a
+trustless one. The payout math binding `sum(shapley_bps) == 10000` is enforced
+by construction off-chain and checked by the `.t.sol` invariants; correctness
+of the estimator itself remains coordinator-attested.
+
+## 12. Embedding space commitment
+
+KNN-Shapley over learned embeddings is meaningless unless everyone agrees on
+the embedding space. `x' = P(x)` for a projection $P$ (e.g. seeded random
+projection or a Matryoshka slice) changes neighbor sets and therefore phi.
+
+The manifest must therefore pin, before any root is computed:
+
+| Field | Meaning |
+|---|---|
+| `embedding.transform` | e.g. `raw`, `random_projection.v1`, `matryoshka-slice` |
+| `embedding.seed` | seed for the random projection matrix |
+| `embedding.dim_out` | 64 or 128 (fixed) |
+| `embedding.source` | model id/revision the embeddings were produced with |
+| `embedding.hash` | hash of $P$ (or of the model weights digest) |
+
+Verifiers must refuse manifests missing this block. The Rust engine does not
+yet enforce it — v1.1 work; until then, two coordinators embedding the same
+corpus with different models will produce different roots, and nothing will
+flag that as an error. This is a silent failure mode, document it as such in
+any integration guide.
+
 ## Out of scope for v1
 
 Multi-tenant identity, per-user quotas, TLS termination, audit logging, running

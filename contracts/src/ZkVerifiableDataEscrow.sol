@@ -9,8 +9,14 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  *
  * Contributors prove membership in the committed Merkle tree without revealing
  * which dataset row or leaf they contributed. Uses a deterministic nullifier
- * (Poseidon(secret, datasetId)) to prevent double-claiming anonymously, and
- * binds the recipient address to the proof to prevent MEV front-running.
+ * (Poseidon(secret, datasetId)) to prevent double-claiming anonymously. The
+ * recipient is committed INSIDE the leaf commitment
+ * (Poseidon(secret, datasetId, shapleyBps, recipient)), so a proof cannot be
+ * replayed to redirect payout to a different address.
+ *
+ * Recipient binding trades claim-time flexibility for MEV safety: the payout
+ * address is fixed when the coordinator commits leaves, which is the standard
+ * deposit-address model.
  *
  * Requires a deployed UltraPLONK / Groth16 verifier contract for the Noir
  * circuit defined in zk/src/main.nr.
