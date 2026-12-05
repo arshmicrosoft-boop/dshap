@@ -16,6 +16,27 @@
 Measured on a 12th-gen Intel i5-1235U, Windows 11, 7.73 GiB RAM.
 Median-of-N, conservative numbers. Method and raw JSON: [`BENCHMARKS.md`](BENCHMARKS.md).
 
+## Guided setup
+
+One command checks your machine, installs exactly what the lockfile pins, builds the extension, and proves it works:
+
+```bash
+python setup.py                  # checks prerequisites, builds, smoke-tests
+python setup.py --check-only     # report only, changes nothing
+python setup.py --yes            # non-interactive (CI, fresh clones)
+python setup.py --skip-contracts # skip the Foundry/Noir section
+```
+
+What it does, in order:
+
+- **Checks prerequisites** — Python ≥ 3.11, `cargo`/`rustc`, `uv` (falls back to plain pip + `.venv`), `git`; warns (not fails) on missing optional `forge` (contracts) and `nargo` (ZK circuit).
+- **Syncs dependencies** — `uv sync --frozen --extra api`, byte-identical to CI.
+- **Builds the extension** — `maturin build --release` → wheel installed into the environment.
+- **Smoke-tests it** — imports `dshap_python` and computes a real `stream_merkle_root_py` root; exits non-zero if anything is broken.
+- **Contracts** — if `forge` is on PATH, installs OpenZeppelin into `contracts/lib/` and runs `forge build`.
+
+`setup.py` is a bootstrapper, not the package build backend — wheels are built by hatchling + maturin (see `pyproject.toml`). Manual equivalent: `uv sync --frozen --extra api && uv pip install maturin && uv run maturin build --release --manifest-path crates/dshap-python/Cargo.toml --out dist && uv pip install dist/*.whl`.
+
 ## Quickstart
 
 ```python
@@ -158,6 +179,7 @@ Dust $10000 - \sum_i q_i$ is awarded one point at a time to the largest remainde
 ## Verify it
 
 ```bash
+python setup.py --check-only              # environment sanity check
 cargo test --workspace                    # 42 Rust tests
 cargo clippy -p dshap-core -- -D warnings # lint gate
 python -m pytest                          # 189 Python tests
