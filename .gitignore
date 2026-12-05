@@ -33,9 +33,11 @@ target/
 tmp_test_*
 tmp_test_*/
 tmp_windowed_*
+tmp_fuzz_*
 *.ckpt
 *.pyd
 .env
+*.proptest-regressions
 
 # playwright mcp artifacts
 .playwright-mcp/

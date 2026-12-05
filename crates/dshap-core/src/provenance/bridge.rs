@@ -339,6 +339,82 @@ fn normalize_bps(
     result
 }
 
+/// Public convenience wrapper: normalize raw f64 Shapley values to exact
+/// integer basis points summing to exactly `target_bps` (default 10,000).
+///
+/// Uses the Largest Remainder Method (Hamilton apportionment) to eliminate
+/// rounding drift and dust-lock.
+pub fn normalize_to_basis_points(
+    raw_values: &[f64],
+    target_bps: u128,
+) -> crate::error::Result<Vec<u128>> {
+    if raw_values.is_empty() {
+        return Err(DshapCoreError::InvalidInput(
+            "raw_values must not be empty".to_string(),
+        ));
+    }
+    if !raw_values.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        return Err(DshapCoreError::InvalidInput(
+            "raw_values must be finite and non-negative".to_string(),
+        ));
+    }
+
+    let total_raw: u128 = raw_values
+        .iter()
+        .map(|v| (*v * 1e6) as u128) // scale to micro-units for integer math
+        .sum();
+
+    if total_raw == 0 {
+        // Equal split fallback
+        let n = raw_values.len() as u128;
+        let per_entry = target_bps / n;
+        let mut result = vec![per_entry; raw_values.len()];
+        let remaining = target_bps - per_entry * n;
+        for i in 0..remaining as usize {
+            result[i] += 1;
+        }
+        return Ok(result);
+    }
+
+    // Largest remainder apportionment
+    let mut raw: Vec<(u128, u128, usize)> = raw_values
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let scaled = (*v * 1e6) as u128;
+            let raw_bps = scaled * target_bps / total_raw;
+            let remainder = (scaled * target_bps) % total_raw;
+            (raw_bps, remainder, i)
+        })
+        .collect();
+
+    let sum: u128 = raw.iter().map(|(r, _, _)| r).sum();
+    let mut dust = if target_bps >= sum {
+        target_bps - sum
+    } else {
+        0
+    };
+
+    raw.sort_by(|a, b| {
+        b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))
+    });
+
+    let mut result = vec![0u128; raw_values.len()];
+    for (raw_bps, _, idx) in &raw {
+        result[*idx] = *raw_bps;
+    }
+
+    let mut dust_pos = 0;
+    let n = result.len();
+    while dust > 0 && dust_pos < n {
+        result[dust_pos % n] += 1;
+        dust -= 1;
+        dust_pos += 1;
+    }
+
+    Ok(result)
+}
+
 /// keccak256 of a string.
 fn keccak256_of_string(s: &str) -> [u8; 32] {
     use sha3::{Digest, Keccak256};
