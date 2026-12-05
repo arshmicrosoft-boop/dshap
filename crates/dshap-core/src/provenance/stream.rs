@@ -75,8 +75,7 @@ impl StreamIngestor {
         let running_leaf_count = last
             .as_ref()
             .map(|r| r.record_count)
-            .unwrap_or(0)
-            .max(0);
+            .unwrap_or(0);
 
         Ok(Self {
             config,
@@ -148,7 +147,7 @@ impl StreamIngestor {
             }
 
             any_chunk_processed = true;
-            let byte_offset = start_offset as u64 + pos as u64;
+            let byte_offset = start_offset + pos as u64;
             total_records += records_in_chunk;
 
             // Fold chunk leaves into running tree.
@@ -161,7 +160,7 @@ impl StreamIngestor {
             };
 
             // Generate proof for the last record in this chunk.
-            let last_record_index = (running_leaves.len() - 1) as usize;
+            let last_record_index = running_leaves.len() - 1;
             let last_proof = if self.config.solidity_compatible {
                 keccak_merkle_proof(&running_leaves, last_record_index)?
             } else {
@@ -313,7 +312,7 @@ fn keccak_merkle_root_from_bytes(leaves: &[[u8; 32]]) -> [u8; 32] {
 fn keccak256_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     use sha3::{Digest, Keccak256};
     let mut hasher = Keccak256::new();
-    hasher.update(&[0x01]);
+    hasher.update([0x01]);
     hasher.update(left);
     hasher.update(right);
     hasher.finalize().into()

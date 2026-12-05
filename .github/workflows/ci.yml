@@ -19,7 +19,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy Zero-Warning Audit
         run: cargo clippy -p dshap-core -- -D warnings
-      - name: Run Unit, Fuzz & Numerical Invariant Suites (37 Tests)
+      - name: Run Unit, Fuzz & Numerical Invariant Suites (42 Tests)
         run: cargo test -p dshap-core --release
 
   python-engine:

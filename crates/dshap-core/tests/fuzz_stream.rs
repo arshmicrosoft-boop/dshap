@@ -11,8 +11,11 @@
 use proptest::prelude::*;
 use std::io::Write;
 
+use dshap_core::hash::sha256;
+use dshap_core::merkle::merkle_root;
 use dshap_core::provenance::windowed_stream::stream_file_byte_bounded;
 use dshap_core::provenance::windowed_stream::stream_file_byte_bounded_sha256;
+use dshap_core::provenance::windowed_stream::stream_merkle_root;
 
 fn fuzz_path(name: &str) -> std::path::PathBuf {
     std::env::current_dir()
@@ -235,6 +238,34 @@ fn test_fuzz_streaming_hash_integrity() {
     use dshap_core::hash::blake3;
     assert_eq!(received_hashes[0], blake3(b"hello").to_vec());
     assert_eq!(received_hashes[1], blake3(b"world").to_vec());
+}
+
+// Fuzz: the O(log N) streaming accumulator must produce exactly the same root
+// as the batch RFC 6962 builder over the same lines, for arbitrary line counts.
+proptest! {
+    #[test]
+    fn prop_stream_merkle_root_matches_batch(
+        lines in proptest::collection::vec("[a-z0-9]{0,40}", 0..40)
+    ) {
+        let path = fuzz_path("root_equiv");
+        let _ = std::fs::remove_file(&path);
+
+        let content = lines.join("\n") + "\n";
+        std::fs::write(&path, content.as_bytes()).unwrap();
+
+        let expected_rows: Vec<String> = lines
+            .iter()
+            .filter(|line| !line.is_empty())
+            .map(|line| hex::encode(sha256(line.as_bytes())))
+            .collect();
+        let expected = merkle_root(&expected_rows).unwrap();
+
+        let (root, count) = stream_merkle_root(&path, Some(64)).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        prop_assert_eq!(count, expected_rows.len());
+        prop_assert_eq!(root, expected);
+    }
 }
 
 // Deterministic test: verify SHA-256 variant produces correct hashes.

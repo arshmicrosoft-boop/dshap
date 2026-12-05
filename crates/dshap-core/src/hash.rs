@@ -1,10 +1,10 @@
-/// Cryptographic hashing primitives for dshap-core.
-///
-/// Two hash functions are provided:
-/// - `sha256` — used for Merkle tree commitments, bit-compatible with the
-///   Python `dshap.manifest` module so proofs verify across the boundary.
-/// - `blake3` — SIMD-accelerated, used for fast zero-copy dataset ingestion
-///   where cross-language Merkle compatibility is not required.
+//! Cryptographic hashing primitives for dshap-core.
+//!
+//! Two hash functions are provided:
+//! - `sha256` — used for Merkle tree commitments, bit-compatible with the
+//!   Python `dshap.manifest` module so proofs verify across the boundary.
+//! - `blake3` — SIMD-accelerated, used for fast zero-copy dataset ingestion
+//!   where cross-language Merkle compatibility is not required.
 
 use sha2::{Digest, Sha256};
 

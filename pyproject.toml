@@ -84,7 +84,13 @@ files = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers --strict-config"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # Emitted by the installed anyio/starlette pair at import time, not by
+    # dshap. Scoped to the exact message so any warning from our own code
+    # still fails the suite.
+    "ignore:The anyio.abc.BlockingPortal alias is deprecated:DeprecationWarning",
+]
 
 [tool.coverage.run]
 source = ["dshap"]

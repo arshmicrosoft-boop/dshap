@@ -47,6 +47,17 @@ pub fn merkle_root(row_sha256: &[String]) -> Result<String> {
     Ok(hex::encode(root_from_hashes(&leaves)))
 }
 
+/// Apply the RFC 6962 leaf prefix to a raw row hash: `SHA256(0x00 || row_hash)`.
+///
+/// Exposed so a windowed ingester can hash a whole batch of leaves in parallel
+/// with rayon before feeding them to the serial [`MerkleAccumulator`] carry.
+pub fn leaf_hash_from_row(row_hash: [u8; 32]) -> [u8; 32] {
+    let mut prefixed = Vec::with_capacity(33);
+    prefixed.push(LEAF_PREFIX);
+    prefixed.extend_from_slice(&row_hash);
+    sha256(&prefixed)
+}
+
 /// Hash a single leaf from its row SHA-256 hex digest.
 fn leaf_hash(row_sha256_hex: &str) -> Result<[u8; 32]> {
     let raw = hex::decode(row_sha256_hex)
@@ -165,6 +176,85 @@ pub fn verify_inclusion(row_sha256: &str, proof: &MerkleProof, root: &str) -> Re
     Ok(computed == root)
 }
 
+/// Incremental RFC 6962 Merkle root accumulator.
+///
+/// Streams leaves left-to-right and maintains the binary decomposition of the
+/// leaf count as a stack of perfect subtree roots. Adding a leaf is amortised
+/// `O(1)` (a binary-counter carry), the whole stream is `O(N)` time, and the
+/// accumulator holds at most `log2(N)` hashes — `O(log N)` memory regardless of
+/// input size. The final `root()` folds the peaks exactly as RFC 6962 splits
+/// the tree, so it is bit-identical to [`merkle_root`] over the same leaves.
+#[derive(Debug, Clone, Default)]
+pub struct MerkleAccumulator {
+    /// Peaks in decreasing subtree size: index 0 is the largest perfect
+    /// subtree, the last entry the smallest. Sizes are powers of two.
+    peaks: Vec<([u8; 32], u64)>,
+    count: u64,
+}
+
+impl MerkleAccumulator {
+    /// Create an empty accumulator (root = `SHA256("")`).
+    pub fn new() -> Self {
+        Self {
+            peaks: Vec::new(),
+            count: 0,
+        }
+    }
+
+    /// Number of leaves appended so far.
+    pub fn len(&self) -> u64 {
+        self.count
+    }
+
+    /// Whether no leaves have been appended.
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Append an already-prefixed leaf hash (`SHA256(0x00 || row_hash)`).
+    pub fn push_leaf(&mut self, leaf: [u8; 32]) {
+        let mut node = leaf;
+        let mut size = 1u64;
+        // Carry: merge with the current smallest peak while sizes match.
+        while let Some((right_hash, right_size)) = self.peaks.last().copied() {
+            if right_size != size {
+                break;
+            }
+            self.peaks.pop();
+            node = node_hash(&right_hash, &node);
+            size *= 2;
+        }
+        self.peaks.push((node, size));
+        self.count += 1;
+    }
+
+    /// Append a row hash, applying the RFC 6962 leaf prefix first.
+    pub fn push_row_hash(&mut self, row_hash: [u8; 32]) {
+        self.push_leaf(leaf_hash_from_row(row_hash));
+    }
+
+    /// Current RFC 6962 root. Empty tree returns `SHA256("")`.
+    pub fn root(&self) -> [u8; 32] {
+        if self.peaks.is_empty() {
+            return sha256(b"");
+        }
+        // Fold from the smallest peak up to the largest. RFC 6962 splits at
+        // the largest power of two below the leaf count, so the right subtree
+        // is the folded suffix and each earlier peak becomes the left sibling:
+        // root = node(peak[0], node(peak[1], ... node(peak[n-2], peak[n-1]))).
+        let mut acc = self.peaks[self.peaks.len() - 1].0;
+        for (hash, _) in self.peaks[..self.peaks.len() - 1].iter().rev() {
+            acc = node_hash(hash, &acc);
+        }
+        acc
+    }
+
+    /// Current root as lowercase hex.
+    pub fn root_hex(&self) -> String {
+        hex::encode(self.root())
+    }
+}
+
 /// High-level Merkle tree builder that sorts rows by `row_id` and produces
 /// both the root and per-row proofs.
 #[derive(Debug, Clone)]
@@ -268,5 +358,42 @@ mod tests {
         let tree = MerkleTree::build(pairs).unwrap();
         assert_eq!(tree.row_ids, vec!["row-000000", "row-000001", "row-000002"]);
         assert!(!tree.root.is_empty());
+    }
+
+    #[test]
+    fn accumulator_matches_batch_root_for_all_small_sizes() {
+        // Every leaf count in [0, 65] exercises a different binary carry
+        // pattern, including the powers of two and off-by-one boundaries.
+        let leaves = make_leaves(65);
+        for n in 0..=leaves.len() {
+            let batch = merkle_root(&leaves[..n]).unwrap();
+            let mut acc = MerkleAccumulator::new();
+            for row_hash in &leaves[..n] {
+                let raw = hex::decode(row_hash).unwrap();
+                acc.push_row_hash(raw.try_into().unwrap());
+            }
+            assert_eq!(acc.len(), n as u64, "leaf count drifted at n={n}");
+            assert_eq!(acc.root_hex(), batch, "root mismatch at n={n}");
+        }
+    }
+
+    #[test]
+    fn accumulator_matches_batch_root_with_prefix_leaves() {
+        // Direct prefixed leaves must equal the same tree built from row hashes.
+        let leaves = make_leaves(17);
+        let mut acc = MerkleAccumulator::new();
+        for row_hash in &leaves {
+            let raw: [u8; 32] = hex::decode(row_hash).unwrap().try_into().unwrap();
+            acc.push_leaf(leaf_hash(&hex::encode(raw)).unwrap());
+        }
+        assert_eq!(acc.root_hex(), merkle_root(&leaves).unwrap());
+    }
+
+    #[test]
+    fn empty_accumulator_root_is_sha256_of_empty() {
+        assert_eq!(
+            MerkleAccumulator::new().root_hex(),
+            hex::encode(sha256(b""))
+        );
     }
 }

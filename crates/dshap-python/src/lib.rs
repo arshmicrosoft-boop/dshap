@@ -332,6 +332,18 @@ fn streaming_ingest_windowed(path: &str, window_mb: usize, solidity_compatible: 
     Ok(total)
 }
 
+/// Stream a file end-to-end into an RFC 6962 Merkle root in O(log N) memory.
+///
+/// Returns `(root_hex, record_count)`. The root is bit-compatible with
+/// `dshap.manifest.merkle_root` over the same line hashes.
+#[pyfunction]
+#[pyo3(signature = (path, window_mb=None))]
+fn stream_merkle_root_py(path: &str, window_mb: Option<usize>) -> PyResult<(String, usize)> {
+    let std_path = std::path::Path::new(path);
+    let window_bytes = window_mb.map(|mb| mb * 1024 * 1024);
+    provenance::stream_merkle_root(std_path, window_bytes).map_err(core_err_to_py)
+}
+
 /// Build an escrow plan from values.json and manifest.json.
 /// Returns a JSON string with the escrow plan.
 #[pyfunction]
@@ -367,6 +379,7 @@ fn dshap_python(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(knn_ratio_vector_py, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(streaming_ingest, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(streaming_ingest_windowed, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(stream_merkle_root_py, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(build_escrow_plan_py, m)?)?;
     Ok(())
 }
