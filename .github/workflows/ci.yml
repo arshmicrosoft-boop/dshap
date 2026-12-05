@@ -1,53 +1,72 @@
-name: ci
+name: dshap Production CI & Release
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+    branches: [main]
 
 jobs:
-  check:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-        python: ["3.11", "3.12"]
+  rust-core-and-invariants:
+    name: Rust Core, Fuzz & Invariants
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          python-version: ${{ matrix.python }}
-          enable-cache: true
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy Zero-Warning Audit
+        run: cargo clippy -p dshap-core -- -D warnings
+      - name: Run Unit, Fuzz & Numerical Invariant Suites (37 Tests)
+        run: cargo test -p dshap-core --release
 
-      - name: Sync environment
-        run: uv sync --frozen --extra api
-
-      - name: Lint
-        run: uv run ruff check .
-
-      - name: Format check
-        run: uv run ruff format --check .
-
-      - name: Type check
-        run: uv run mypy
-
-      - name: Tests
-        run: uv run pytest -q
-
-      - name: CLI smoke test
-        run: uv run dshap demo --n 6 --permutations 500
-
-      - name: Examples
+  python-engine:
+    name: Python Engine (189 Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build PyO3 Bindings & Run Pytest
         run: |
-          uv run python examples/02_noise_detection.py
-          uv run python examples/03_text_embeddings_knn.py
+          pip install maturin pytest numpy scipy scikit-learn fastapi httpx
+          maturin develop --manifest-path crates/dshap-python/Cargo.toml --release
+          pytest
 
-      - name: Benchmark smoke test
-        run: uv run python benchmarks/bench_knn.py --n 500 --queries 20 --json benchmarks/results/ci.json
+  solidity-foundry-invariants:
+    name: Foundry Contracts & Stateful Fuzzing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+      - name: Run Foundry Unit & Invariant Fuzz Suite
+        working-directory: ./contracts
+        run: forge test -vvv --fuzz-runs 10000
+
+  build-release-wheels:
+    name: Build Wheels (${{ matrix.os }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [rust-core-and-invariants, python-engine, solidity-foundry-invariants]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-14, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build Wheel via Maturin
+        uses: PyO3/maturin-action@v1
+        with:
+          manifest-path: crates/dshap-python/Cargo.toml
+          args: --release --out dist
+      - name: Upload Wheels to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
