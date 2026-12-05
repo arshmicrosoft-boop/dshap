@@ -14,7 +14,7 @@ dshap closes this gap with a three-layer platform:
 
 1. **Rust Core Engine** — Zero-copy, byte-windowed streaming ingestion (`memmap2` + `rayon`), exact KNN-Shapley valuation in `O(M·N log N)` via backward recurrence, and RFC 6962 Merkle commitments with keccak256 dual-topology for EVM compatibility.
 2. **On-Chain Registry & Escrow** — Solidity `DatasetRegistry` anchors dataset Merkle roots with challenge windows; `VerifiableDataEscrow` distributes rewards proportionally to Shapley basis points via Merkle inclusion proofs.
-3. **PyO3 Python Bindings** — `pip install dshap` drops the engine into PyTorch DataLoaders and HuggingFace pipelines with two lines of code.
+3. **PyO3 Python Bindings** - The compiled `dshap_python` extension drops the engine into PyTorch DataLoaders and HuggingFace pipelines with two lines of code. Build from source with `maturin build`; PyPI publication (`dshap-engine`, `dshap-python`) is on the roadmap.
 
 ---
 
@@ -165,7 +165,7 @@ Run `cargo bench --bench dshap_benchmarks` for live numbers on your hardware. Cr
 | Phase | Deliverable | Status |
 |-------|-------------|--------|
 | 1 | Rust core: Merkle, KNN-Shapley, hashing | ✅ Done |
-| 2 | PyO3 bindings: `pip install dshap` | ✅ Done |
+| 2 | PyO3 bindings: `dshap_python` extension | ✅ Done (source build; PyPI pending) |
 | 3 | Solidity escrow + registry | ✅ Done |
 | 4 | Byte-windowed streaming (OOM fix) | ✅ Done |
 | 5 | criterion benchmarks | ✅ Done |
