@@ -3,7 +3,7 @@ requires = ["maturin>=1.0,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "dshap"
+name = "dshap-python"
 version = "0.1.0"
 description = "High-performance Data Shapley core engine (Rust) with PyO3 bindings for Python ML pipelines."
 readme = "README.md"

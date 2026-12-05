@@ -31,11 +31,18 @@ jobs:
         with:
           python-version: "3.11"
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build PyO3 Bindings & Run Pytest
+      - name: Install Python engine & test dependencies
         run: |
           pip install maturin pytest numpy scipy scikit-learn fastapi httpx
-          maturin develop --manifest-path crates/dshap-python/Cargo.toml --release
-          pytest
+          pip install -e .
+      - name: Build PyO3 extension wheel
+        run: maturin build --release --manifest-path crates/dshap-python/Cargo.toml --out dist
+      - name: Install extension wheel & smoke-test import
+        run: |
+          pip install --force-reinstall --no-deps dist/*.whl
+          python -c "import dshap_python; print('dshap_python OK')"
+      - name: Run Pytest
+        run: pytest
 
   solidity-foundry-invariants:
     name: Foundry Contracts & Stateful Fuzzing

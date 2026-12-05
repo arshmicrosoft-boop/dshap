@@ -94,6 +94,7 @@ best run.
 
 ```bash
 # Build the PyO3 extension (maturin, or the manual DLL rename on Windows)
+python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
 maturin develop --manifest-path crates/dshap-python/Cargo.toml --release
 
 # End-to-end scaling + sustained 10 GiB
