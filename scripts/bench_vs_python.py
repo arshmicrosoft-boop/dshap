@@ -17,10 +17,23 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import hashlib
+import statistics
 import tempfile
 import time
 
 import dshap_python as dshap
+
+REPEATS = 3
+
+
+def median_seconds(fn) -> float:
+    """Run ``fn`` REPEATS times and return the median wall time."""
+    timings = []
+    for _ in range(REPEATS):
+        started = time.perf_counter()
+        fn()
+        timings.append(time.perf_counter() - started)
+    return statistics.median(timings)
 
 
 def bench_ingestion(num_lines: int = 1_000_000) -> tuple[float, float, float]:
@@ -38,20 +51,26 @@ def bench_ingestion(num_lines: int = 1_000_000) -> tuple[float, float, float]:
 
     try:
         # 1. Pure Python SHA-256 / leaf hash baseline
-        t0 = time.perf_counter()
-        with open(path, "rb") as f:
-            leaves = [
-                hashlib.sha256(b"\x00" + row.rstrip(b"\r\n")).digest()
-                for row in f
-                if row.strip()
-            ]
-        py_time = time.perf_counter() - t0
+        def python_ingest() -> None:
+            with open(path, "rb") as f:
+                [
+                    hashlib.sha256(b"\x00" + row.rstrip(b"\r\n")).digest()
+                    for row in f
+                    if row.strip()
+                ]
+
+        py_time = median_seconds(python_ingest)
 
         # 2. Rust O(1) memory-bounded windowed streaming ingestion
-        t0 = time.perf_counter()
-        count = dshap.streaming_ingest_windowed(path, window_mb=64, solidity_compatible=False)
-        rs_time = time.perf_counter() - t0
+        count = 0
 
+        def rust_ingest() -> None:
+            nonlocal count
+            count = dshap.streaming_ingest_windowed(
+                path, window_mb=64, solidity_compatible=False
+            )
+
+        rs_time = median_seconds(rust_ingest)
         assert count == num_lines, f"expected {num_lines} rows, got {count}"
 
         return size_mb, py_time, rs_time
@@ -72,35 +91,38 @@ def bench_knn_shapley(
 
     # 1. Pure Python / NumPy loop (KNN-Shapley backward recurrence)
     np_ = __import__("numpy")
-    t0 = time.perf_counter()
-    phi_py = np_.zeros(n_train, dtype=np_.float64)
-    for j in range(n_val):
-        dists = np_.sum((x_train - x_val[j]) ** 2, axis=1)
-        order = np_.argsort(dists, kind="mergesort")
-        s = np_.zeros(n_train, dtype=np_.float64)
-        s[n_train - 1] = float(y_train[order[n_train - 1]] == y_val[j]) / n_train
-        for i in range(n_train - 2, -1, -1):
-            match_i = float(y_train[order[i]] == y_val[j])
-            match_next = float(y_train[order[i + 1]] == y_val[j])
-            s[i] = s[i + 1] + (match_i - match_next) * min(k, i + 1) / (k * (i + 1))
-        for i in range(n_train):
-            phi_py[order[i]] += s[i] / n_val
-    py_time = time.perf_counter() - t0
+
+    def python_knn() -> None:
+        phi_py = np_.zeros(n_train, dtype=np_.float64)
+        for j in range(n_val):
+            dists = np_.sum((x_train - x_val[j]) ** 2, axis=1)
+            order = np_.argsort(dists, kind="mergesort")
+            s = np_.zeros(n_train, dtype=np_.float64)
+            s[n_train - 1] = float(y_train[order[n_train - 1]] == y_val[j]) / n_train
+            for i in range(n_train - 2, -1, -1):
+                match_i = float(y_train[order[i]] == y_val[j])
+                match_next = float(y_train[order[i + 1]] == y_val[j])
+                s[i] = s[i + 1] + (match_i - match_next) * min(k, i + 1) / (k * (i + 1))
+            for i in range(n_train):
+                phi_py[order[i]] += s[i] / n_val
+
+    py_time = median_seconds(python_knn)
 
     # 2. Rust Exact KNN-Shapley via PyO3 bindings
-    t0 = time.perf_counter()
-    _ = dshap.knn_shapley_py(
-        x_train.ravel().tolist(),  # train
-        y_train.tolist(),          # train_labels
-        n_train,                   # n
-        dim,                       # dim
-        x_val.ravel().tolist(),    # queries
-        y_val.tolist(),            # query_labels
-        n_val,                     # m
-        dim,                       # query_dim
-        k,                         # k
-    )
-    rs_time = time.perf_counter() - t0
+    def rust_knn() -> None:
+        dshap.knn_shapley_py(
+            x_train.ravel().tolist(),  # train
+            y_train.tolist(),          # train_labels
+            n_train,                   # n
+            dim,                       # dim
+            x_val.ravel().tolist(),    # queries
+            y_val.tolist(),            # query_labels
+            n_val,                     # m
+            dim,                       # query_dim
+            k,                         # k
+        )
+
+    rs_time = median_seconds(rust_knn)
 
     return py_time, rs_time
 
@@ -118,7 +140,7 @@ def main() -> None:
         f"**{rs_ing:.3f}s ({size_mb / rs_ing:.1f} MB/s)** | **{py_ing / rs_ing:.1f}x** |"
     )
     print(
-        f"| **Exact KNN-Shapley (4,000 × 400 × 64d)** | "
+        f"| **Exact KNN-Shapley (4,000 x 400 x 64d)** | "
         f"{py_knn:.2f}s | **{rs_knn:.3f}s** | **{py_knn / rs_knn:.1f}x** |"
     )
     print()

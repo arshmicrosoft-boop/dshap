@@ -34,6 +34,10 @@ tmp_test_*
 tmp_test_*/
 tmp_windowed_*
 tmp_fuzz_*
+tmp_bench_*
+tmp_cmp_*
+tmp_split*
+tmp_check*
 *.ckpt
 *.pyd
 .env

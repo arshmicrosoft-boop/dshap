@@ -187,6 +187,38 @@ where
     Ok(total_records)
 }
 
+/// Compute an RFC 6962 Merkle root over a file's non-empty lines in a single
+/// streaming pass.
+///
+/// This is the end-to-end provenance primitive: memory-mapped zero-copy reads,
+/// byte-bounded windows (default 64 MB), `rayon`-parallel SHA-256 per line, and
+/// an [`crate::merkle::MerkleAccumulator`] that keeps only `O(log N)` subtree
+/// hashes. Peak heap is independent of file size, so a 10 GB JSONL file uses
+/// the same working set as a 10 MB one.
+///
+/// Returns `(root_hex, record_count)`.
+pub fn stream_merkle_root(
+    path: &Path,
+    window_size: Option<usize>,
+) -> crate::error::Result<(String, usize)> {
+    use crate::merkle::{leaf_hash_from_row, MerkleAccumulator};
+
+    let mut acc = MerkleAccumulator::new();
+    let total = stream_file_byte_bounded_sha256(path, window_size, |_idx, hashes| {
+        // The leaf-prefix hash is independent per row, so parallelise it across
+        // the window. Only the O(log N) accumulator carry remains serial.
+        let leaves: Vec<[u8; 32]> = hashes
+            .par_iter()
+            .map(|row_hash| leaf_hash_from_row(*row_hash))
+            .collect();
+        for leaf in leaves {
+            acc.push_leaf(leaf);
+        }
+        Ok(())
+    })?;
+    Ok((acc.root_hex(), total))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,6 +269,32 @@ mod tests {
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), 50);
         assert_eq!(seen, 50);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stream_merkle_root_matches_batch_root() {
+        use crate::hash::sha256;
+        use crate::merkle::merkle_root;
+
+        let path = test_path("stream_root");
+        let _ = std::fs::remove_file(&path);
+
+        // Exercise a line count that is not a power of two so the RFC 6962
+        // split and the accumulator's carry pattern are both non-trivial.
+        let lines: Vec<String> = (0..37).map(|i| format!("row-{i}")).collect();
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+        let row_hashes: Vec<String> = lines
+            .iter()
+            .map(|line| hex::encode(sha256(line.as_bytes())))
+            .collect();
+        let expected = merkle_root(&row_hashes).unwrap();
+
+        let (root, count) = stream_merkle_root(&path, Some(64)).unwrap();
+        assert_eq!(count, lines.len());
+        assert_eq!(root, expected);
 
         let _ = std::fs::remove_file(&path);
     }

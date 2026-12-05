@@ -155,7 +155,7 @@ fn test_hamilton_apportionment_exact_10000() {
     }
 }
 
-/// Property-based Hamilton apportionment: random vectors must always sum to 10,000.
+// Property-based Hamilton apportionment: random vectors must always sum to 10,000.
 proptest! {
     #[test]
     fn prop_hamilton_apportionment_always_10000(

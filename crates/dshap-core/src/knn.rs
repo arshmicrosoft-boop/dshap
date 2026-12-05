@@ -87,6 +87,7 @@ fn additive_shapley(
 /// * `query_batch_size` — queries per batch. `None` derives a batch of `m`.
 /// * `max_queries` — subsample at most this many queries (deterministic).
 /// * `seed` — seed for query subsampling.
+#[allow(clippy::too_many_arguments)]
 pub fn knn_shapley(
     train: &[f64],
     train_labels: &[i64],
@@ -224,7 +225,7 @@ pub fn knn_shapley(
         for qi in 0..(stop - start) {
             let ql = y_batch[qi];
             for ni in 0..n {
-                let train_idx = order[[ni, qi]] as usize;
+                let train_idx = order[[ni, qi]];
                 if train_labels[train_idx] == ql {
                     indicators[[ni, qi]] = 1.0;
                 }
@@ -236,7 +237,7 @@ pub fn knn_shapley(
         for qi in 0..(stop - start) {
             let mut cnt: f64 = 0.0;
             for ni in 0..kk {
-                let train_idx = order[[ni, qi]] as usize;
+                let train_idx = order[[ni, qi]];
                 if train_labels[train_idx] == y_batch[qi] {
                     cnt += 1.0;
                 }

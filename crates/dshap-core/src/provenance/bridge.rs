@@ -81,7 +81,7 @@ fn read_values_table(path: &Path) -> Result<ValuesTablePayload> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| DshapCoreError::Ingestion(format!("cannot read {path:?}: {e}")))?;
     let payload: ValuesTablePayload =
-        serde_json::from_str(&text).map_err(|e| DshapCoreError::Serialization(e))?;
+        serde_json::from_str(&text).map_err(DshapCoreError::Serialization)?;
     Ok(payload)
 }
 
@@ -108,7 +108,7 @@ fn read_manifest(path: &Path) -> Result<ManifestPayload> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| DshapCoreError::Ingestion(format!("cannot read {path:?}: {e}")))?;
     let payload: ManifestPayload =
-        serde_json::from_str(&text).map_err(|e| DshapCoreError::Serialization(e))?;
+        serde_json::from_str(&text).map_err(DshapCoreError::Serialization)?;
     Ok(payload)
 }
 
@@ -285,8 +285,8 @@ fn normalize_bps(
         let per_entry = if n > 0 { target_bps / n as u128 } else { 0 };
         let mut result = entries.to_vec();
         let last_idx = n.saturating_sub(1);
-        for i in 0..last_idx {
-            result[i].shapley_bps = per_entry;
+        for item in result.iter_mut().take(last_idx) {
+            item.shapley_bps = per_entry;
         }
         if let Some(last) = result.last_mut() {
             last.shapley_bps = target_bps - per_entry * (last_idx as u128);
@@ -306,11 +306,7 @@ fn normalize_bps(
         .collect();
 
     let sum: u128 = raw.iter().map(|(r, _, _)| r).sum();
-    let mut dust = if target_bps >= sum {
-        target_bps - sum
-    } else {
-        0
-    };
+    let mut dust = target_bps.saturating_sub(sum);
 
     // Sort by remainder descending, tie-break by index.
     raw.sort_by(|a, b| {
@@ -319,8 +315,8 @@ fn normalize_bps(
 
     let mut result = entries.to_vec();
     let n = result.len();
-    for i in 0..n {
-        result[i].shapley_bps = raw
+    for (i, item) in result.iter_mut().enumerate() {
+        item.shapley_bps = raw
             .iter()
             .find(|(_, _, idx)| *idx == i)
             .map(|(r, _, _)| *r)
@@ -370,8 +366,8 @@ pub fn normalize_to_basis_points(
         let per_entry = target_bps / n;
         let mut result = vec![per_entry; raw_values.len()];
         let remaining = target_bps - per_entry * n;
-        for i in 0..remaining as usize {
-            result[i] += 1;
+        for item in result.iter_mut().take(remaining as usize) {
+            *item += 1;
         }
         return Ok(result);
     }
@@ -389,11 +385,7 @@ pub fn normalize_to_basis_points(
         .collect();
 
     let sum: u128 = raw.iter().map(|(r, _, _)| r).sum();
-    let mut dust = if target_bps >= sum {
-        target_bps - sum
-    } else {
-        0
-    };
+    let mut dust = target_bps.saturating_sub(sum);
 
     raw.sort_by(|a, b| {
         b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2))

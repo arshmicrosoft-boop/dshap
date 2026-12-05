@@ -1,0 +1,95 @@
+{
+  "hardware": {
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1235U",
+    "os": "Windows 11",
+    "arch": "AMD64",
+    "python": "3.12.10",
+    "logical_cpus": 12,
+    "ram_gib": 7.73
+  },
+  "engine": {
+    "rust_extension": "dshap_python.pyd"
+  },
+  "results": [
+    {
+      "rows": 2000000,
+      "bytes": 234888890,
+      "mib": 224.008,
+      "root_sha256": "b78d82dc9d62080dc176c77fd329b98811b0e947f88ecbef9ddd60ade1cf93e4",
+      "runs_seconds": [
+        0.555224,
+        0.569182,
+        0.555492,
+        0.546378,
+        0.566332
+      ],
+      "median_seconds": 0.555492,
+      "best_seconds": 0.546378,
+      "mib_per_second": 403.26,
+      "rows_per_second": 3600409.3,
+      "window_mb": 64
+    },
+    {
+      "rows": 4000000,
+      "bytes": 470888890,
+      "mib": 449.075,
+      "root_sha256": "0dcd5ba314eb1d51ab5a96f2199e045e4b783e669f1793c2072347b055e88394",
+      "runs_seconds": [
+        1.139874,
+        1.120968,
+        1.119013,
+        1.155133,
+        1.108578
+      ],
+      "median_seconds": 1.120968,
+      "best_seconds": 1.108578,
+      "mib_per_second": 400.61,
+      "rows_per_second": 3568343.2,
+      "window_mb": 64
+    },
+    {
+      "rows": 8000000,
+      "bytes": 942888890,
+      "mib": 899.209,
+      "root_sha256": "8913ccf8a0c5658f40116270174c312990d7fd335b12cc05e734a46b18d15216",
+      "runs_seconds": [
+        2.249274,
+        2.211871,
+        2.435227,
+        2.793457,
+        2.462197
+      ],
+      "median_seconds": 2.435227,
+      "best_seconds": 2.211871,
+      "mib_per_second": 369.25,
+      "rows_per_second": 3285114.6,
+      "window_mb": 64
+    }
+  ],
+  "python_reference": null,
+  "bit_compatibility": {
+    "rows": 2000000,
+    "python_root": "b78d82dc9d62080dc176c77fd329b98811b0e947f88ecbef9ddd60ade1cf93e4",
+    "rust_root": "b78d82dc9d62080dc176c77fd329b98811b0e947f88ecbef9ddd60ade1cf93e4",
+    "match": true,
+    "rust_count": 2000000
+  },
+  "sustained": {
+    "target_gib": 10.0,
+    "passes": 12,
+    "file_mib": 899.209,
+    "processed_mib": 10790.507,
+    "seconds": 35.428,
+    "mib_per_second": 304.57,
+    "ten_gib_seconds": 33.62,
+    "note": "Measured sustained throughput over 10.54 GiB of JSONL in 12 passes; the ten_gib_seconds figure normalises the measured run to exactly 10 GiB."
+  },
+  "projection_10gib": {
+    "target_mib": 10240,
+    "throughput_mib_per_second": 369.25,
+    "projected_seconds": 27.73,
+    "projected_minutes": 0.46,
+    "basisRows": 8000000,
+    "note": "Linear projection from measured throughput at 8,000,000 rows. Memory is O(log N) + one 64 MiB window, so throughput is size-independent."
+  }
+}
