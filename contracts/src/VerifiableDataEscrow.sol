@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "./IDatasetRegistry.sol";
 
 /**
  * @title VerifiableDataEscrow
@@ -16,6 +17,11 @@ import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
  * contract verifies the proof against the committed root and pays out
  * proportionally from the escrowed token pool.
  *
+ * Claims are gated by the DatasetRegistry dispute window: a root whose
+ * challenge was upheld is invalidated and cannot be paid against. A claim
+ * deadline bounds the withdrawal window; unclaimed tokens may be swept by the
+ * owner after it closes, up to the true excess over reserved claim funds.
+ *
  * The Merkle root is immutable after construction: any change to the valuation
  * requires a new escrow contract. This guarantees that payouts cannot be
  * altered after commitment.
@@ -26,8 +32,16 @@ contract VerifiableDataEscrow {
     IERC20 public immutable rewardToken;
     uint256 public immutable totalPool;
     uint256 public immutable totalShapleyBps;
+    /// @dev Dataset registry used to gate claims behind the dispute window.
+    IDatasetRegistry public immutable registry;
     /// @dev Deployer, authorized to sweep unclaimed rewards.
     address public immutable owner;
+    /// @dev Timestamp after which unclaimed tokens may be swept by the owner.
+    uint256 public immutable claimDeadline;
+    /// @dev Total tokens ever deposited into this escrow.
+    uint256 public totalDeposited;
+    /// @dev Total wei already paid out to claimants.
+    uint256 public totalClaimed;
 
     mapping(address => bool) public hasClaimed;
 
@@ -39,24 +53,32 @@ contract VerifiableDataEscrow {
      * @dev Construct the escrow with a committed Merkle root.
      * @param _root          Merkle root of Shapley commitments (from Rust engine)
      * @param _datasetId     Identifier for the dataset being valued
+     * @param _registry      DatasetRegistry address used to gate claims
      * @param _token         ERC20 reward token
      * @param _totalPool     Total token amount deposited for distribution
      * @param _totalShapleyBps Sum of all Shapley basis points (must equal 10000)
+     * @param _claimDeadline Timestamp after which unclaimed tokens may be swept
      */
     constructor(
         bytes32 _root,
         bytes32 _datasetId,
+        IDatasetRegistry _registry,
         address _token,
         uint256 _totalPool,
-        uint256 _totalShapleyBps
+        uint256 _totalShapleyBps,
+        uint256 _claimDeadline
     ) {
         require(_totalPool > 0, "pool must be positive");
         require(_totalShapleyBps > 0, "total Shapley bps must be positive");
+        require(_claimDeadline > block.timestamp, "deadline must be in the future");
+        require(address(_registry) != address(0), "registry must be set");
         datasetMerkleRoot = _root;
         datasetId = _datasetId;
+        registry = _registry;
         rewardToken = IERC20(_token);
         totalPool = _totalPool;
         totalShapleyBps = _totalShapleyBps;
+        claimDeadline = _claimDeadline;
         owner = msg.sender;
     }
 
@@ -69,6 +91,7 @@ contract VerifiableDataEscrow {
             rewardToken.transferFrom(msg.sender, address(this), amount),
             "token transfer failed"
         );
+        totalDeposited += amount;
         emit Deposit(msg.sender, amount);
     }
 
@@ -89,6 +112,16 @@ contract VerifiableDataEscrow {
         require(shapleyBps > 0, "shapley bps must be positive");
         require(shapleyBps <= totalShapleyBps, "shapley bps exceeds total");
         require(datasetIdParam == datasetId, "dataset id mismatch");
+        // Gate the claim behind the DatasetRegistry dispute window: an upheld
+        // challenge invalidates the root and blocks all payouts against it.
+        require(
+            registry.isRootFinalized(datasetIdParam, datasetMerkleRoot),
+            "root not finalized"
+        );
+        require(
+            block.timestamp <= claimDeadline,
+            "claim period closed"
+        );
 
         // Leaf: keccak256(abi.encode(contributor, datasetId, shapleyBps))
         bytes32 leaf = keccak256(
@@ -111,6 +144,8 @@ contract VerifiableDataEscrow {
             "token transfer failed"
         );
 
+        totalClaimed += payout;
+
         emit RewardClaimed(contributor, payout, shapleyBps);
     }
 
@@ -120,13 +155,20 @@ contract VerifiableDataEscrow {
      */
     function withdrawUnclaimed() external {
         require(msg.sender == owner, "not owner");
-        uint256 balance = rewardToken.balanceOf(address(this));
-        require(balance > 0, "nothing to withdraw");
         require(
-            rewardToken.transfer(msg.sender, balance),
+            block.timestamp > claimDeadline,
+            "claim period not closed"
+        );
+        uint256 balance = rewardToken.balanceOf(address(this));
+        // Reserve wei for pending claimants: totalPool minus what's already paid.
+        uint256 reserved = totalPool > totalClaimed ? totalPool - totalClaimed : 0;
+        uint256 sweepable = balance > reserved ? balance - reserved : 0;
+        require(sweepable > 0, "nothing sweepable");
+        require(
+            rewardToken.transfer(msg.sender, sweepable),
             "token transfer failed"
         );
-        emit Withdraw(msg.sender, balance);
+        emit Withdraw(msg.sender, sweepable);
     }
 
     /**

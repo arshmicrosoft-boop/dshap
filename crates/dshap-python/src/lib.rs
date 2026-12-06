@@ -266,6 +266,7 @@ fn build_py_result(result: knn::KNNShapleyResult) -> PyKNNShapleyResult {
 ///
 /// `sybil_epsilon` (optional) discounts the payout of near-duplicate
 /// neighbours within euclidean distance `eps` (Sybil-cluster resistance).
+#[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, sybil_epsilon=None))]
 fn knn_shapley_py(

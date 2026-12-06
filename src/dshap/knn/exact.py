@@ -96,41 +96,83 @@ def _targets(values: npt.ArrayLike, name: str, utility: Utility) -> npt.NDArray[
     return value
 
 
-def _apply_sybil_discount(
-    order: "np.ndarray",
-    distance: "np.ndarray",
-    x: "np.ndarray",
+def _sybil_col_coalesce(
+    x: np.ndarray,
+    col_order: np.ndarray,      # (n,) row indices sorted by distance
+    col_dist: np.ndarray,       # (n,) sorted distances
+    col_utils: np.ndarray,      # (n,) utilities in distance order
     eps: float,
-    stack: "np.ndarray",
-) -> None:
-    """Scale cluster members' contributions by 1/cluster_size, in place.
+    k: int,
+    phi_sum: np.ndarray,        # (n,) mutable, accumulated in place
+) -> float:
+    """Case-B Sybil resistance: pre-recurrence cluster coalescing for one column.
 
-    ``order``/``distance`` are ``(n, batch)`` sorted per column; ``stack`` is the
-    per-neighbour contribution matrix ``(n, batch)``. Clusters are groups of
-    consecutive (distance-ordered) neighbours within euclidean distance ``eps``
-    of the cluster's nearest member. Cloning a row c times then yields zero
-    net extra payout: the clone shares one slice.
+    Groups contiguous near-duplicate neighbours (within ``eps`` euclidean
+    distance of the cluster anchor) into representative clusters, computes each
+    cluster's mean utility ``ū(C_r) = (1/|C_r|) Σ u(z, z_val)``, runs the exact
+    1-D backward recurrence over the ``n_clusters`` unique clusters, and
+    scatters ``φ(C_r) / |C_r|`` back to every member row via ``phi_sum``.
+
+    This preserves the Efficiency Axiom exactly
+    (``Σ φ_i ≡ ν(D_dedup) − ν(∅)``) and prevents K-neighborhood griefing: 100
+    Sybil clones occupy only **one** slot in the top-``K``.
+
+    Returns the coalesced full-coalition value ``ν(D_dedup)`` for this column,
+    to be added to ``full_total``.
     """
-    n, batch = order.shape
-    for qi in range(batch):
-        i = 0
-        while i < n:
-            anchor_idx = int(order[i, qi])
-            anchor_row = x[anchor_idx]
-            anchor_dist = float(np.sqrt(max(distance[i, qi], 0.0)))
-            j = i + 1
-            while j < n:
-                if float(np.sqrt(max(distance[j, qi], 0.0))) > anchor_dist + eps:
-                    break
-                cand = x[int(order[j, qi])]
-                diff = cand - anchor_row
-                if float(np.sqrt(np.dot(diff, diff))) <= eps:
-                    j += 1
-                else:
-                    break
-            if j - i > 1:
-                stack[i:j, qi] /= float(j - i)
-            i = j
+    import math
+
+    n = col_order.shape[0]
+    # 1. Coalesce into contiguous clusters.
+    cluster_member_positions = []
+    cluster_mean_utils = []
+    cluster_sizes = []
+    i = 0
+    while i < n:
+        anchor_dist = math.sqrt(max(col_dist[i], 0.0))
+        j = i + 1
+        while j < n:
+            if math.sqrt(max(col_dist[j], 0.0)) > anchor_dist + eps:
+                break
+            diff = x[col_order[i]] - x[col_order[j]]
+            if math.sqrt(float(np.dot(diff, diff))) <= eps:
+                j += 1
+            else:
+                break
+        cluster_member_positions.append(np.arange(i, j))
+        cluster_mean_utils.append(float(np.mean(col_utils[i:j])))
+        cluster_sizes.append(j - i)
+        i = j
+
+    n_clusters = len(cluster_mean_utils)
+    if n_clusters == 0:
+        return 0.0
+
+    # 2. Full coalition over coalesced clusters: ν(D_dedup).
+    kk = min(k, n_clusters)
+    nu_full_col = float(np.sum(cluster_mean_utils[:kk]) / kk)
+
+    # 3. Exact 1-D backward recurrence over clusters.
+    cm = np.asarray(cluster_mean_utils, dtype=np.float64)
+    base = cm[-1] / n_clusters
+    if n_clusters > 1:
+        difference = cm[:-1] - cm[1:]
+        ratios = knn_ratio_vector(n_clusters, k)
+        difference = difference * ratios
+        values = np.cumsum(difference[::-1])[::-1]
+    else:
+        values = np.empty(0, dtype=np.float64)
+    cluster_stack = np.empty(n_clusters, dtype=np.float64)
+    if n_clusters > 1:
+        cluster_stack[:-1] = values + base
+    cluster_stack[-1] = base
+
+    # 4. Scatter φ(C_r) / |C_r| back to every member row.
+    for c in range(n_clusters):
+        member_rows = col_order[cluster_member_positions[c]]
+        phi_sum[member_rows] += cluster_stack[c] / cluster_sizes[c]
+
+    return nu_full_col
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,29 +421,44 @@ def knn_shapley(
             indicators = np.empty((n, stop - start), dtype=np.float64)
             for qi in range(stop - start):
                 indicators[:, qi] = _utility_vector(utility, ordered[:, qi], y_batch[qi])
-        # The full coalition uses the K nearest neighbours for every query.
-        full_total += float(indicators[:k].sum() / k)
-        base = indicators[-1] / n
-
-        difference = indicators[:-1] - indicators[1:]
-        difference *= ratios[:, None]
-        values = np.cumsum(difference[::-1], axis=0)[::-1]
-        values += base
-
-        stack = np.empty((n, stop - start), dtype=np.float64)
-        stack[-1] = base
-        stack[:-1] = values
-        del difference, values
-
         if sybil_epsilon is not None:
-            _apply_sybil_discount(order, distance, x, sybil_epsilon, stack)
-            del distance, order
+            # Case B: pre-recurrence cluster coalescing, per query column.
+            # Near-duplicate neighbours occupy ONE K-slot; each member receives
+            # φ(C_r)/|C_r|, preserving Efficiency exactly.
+            for qi_local in range(stop - start):
+                col_order = order32[:, qi_local]
+                col_dist = distance[:, qi_local]
+                col_utils = indicators[:, qi_local]
+                full_total += _sybil_col_coalesce(
+                    x,
+                    col_order,
+                    col_dist,
+                    col_utils,
+                    sybil_epsilon,
+                    k,
+                    phi_sum,
+                )
+            del distance, order, indicators
+        else:
+            # The full coalition uses the K nearest neighbours for every query.
+            full_total += float(indicators[:k].sum() / k)
+            base = indicators[-1] / n
 
-        phi_sum += np.bincount(
-            order32.reshape(-1),
-            weights=stack.reshape(-1),
-            minlength=n,
-        )
+            difference = indicators[:-1] - indicators[1:]
+            difference *= ratios[:, None]
+            values = np.cumsum(difference[::-1], axis=0)[::-1]
+            values += base
+
+            stack = np.empty((n, stop - start), dtype=np.float64)
+            stack[-1] = base
+            stack[:-1] = values
+            del difference, values
+
+            phi_sum += np.bincount(
+                order32.reshape(-1),
+                weights=stack.reshape(-1),
+                minlength=n,
+            )
 
     return KNNShapleyResult(
         phi=phi_sum / m,

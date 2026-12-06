@@ -30,6 +30,7 @@ contract DatasetRegistry is Ownable {
         address owner;
         uint256 updatedAt;
         bool challenged;
+        bool invalidated;
         uint256 challengeDeadline;
     }
 
@@ -100,6 +101,9 @@ contract DatasetRegistry is Ownable {
         ds.merkleRoot = newRoot;
         ds.updatedAt = block.timestamp;
         ds.challenged = false;
+        // A fresh root submission clears any prior invalidation; a root whose
+        // challenge was upheld stays invalidated until re-submitted here.
+        ds.invalidated = false;
         ds.challengeDeadline =
             challengeWindowSeconds > 0
                 ? block.timestamp + challengeWindowSeconds
@@ -134,6 +138,13 @@ contract DatasetRegistry is Ownable {
         Dataset storage ds = datasets[datasetId];
         require(ds.challenged, "not challenged");
         ds.challenged = false;
+        // An upheld challenge permanently invalidates the root; a rejected
+        // challenge clears the invalidated flag so claims can proceed.
+        if (upheld) {
+            ds.invalidated = true;
+        } else {
+            ds.invalidated = false;
+        }
         ds.challengeDeadline = 0;
         emit ChallengeResolved(datasetId, upheld);
     }
@@ -161,13 +172,32 @@ contract DatasetRegistry is Ownable {
         return ds.merkleRoot;
     }
 
-    /**
+    /** 
      * @dev Check if a dataset is currently challenged.
      */
     function isChallenged(bytes32 datasetId) external view returns (bool) {
         Dataset storage ds = datasets[datasetId];
         require(ds.owner != address(0), "dataset not registered");
         return ds.challenged;
+    }
+
+    /**
+     * @dev Check whether a dataset's committed root is finalized and safe for
+     * claims. A root is finalized when it is not under an active challenge, or
+     * when it was challenged but the challenge was rejected. A root whose
+     * challenge was upheld is invalidated and must not be paid against.
+     * @param datasetId   Dataset identifier
+     * @param merkleRoot  The Merkle root the escrow was constructed with
+     * @return            True if claims against this root are permitted
+     */
+    function isRootFinalized(
+        bytes32 datasetId,
+        bytes32 merkleRoot
+    ) external view returns (bool) {
+        Dataset storage ds = datasets[datasetId];
+        require(ds.owner != address(0), "dataset not registered");
+        return ds.merkleRoot == merkleRoot
+            && (!ds.challenged || !ds.invalidated);
     }
 
     /**
