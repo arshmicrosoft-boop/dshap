@@ -1,193 +1,108 @@
-# dshap: Verifiable Data Provenance & Shapley Settlement for AI
+# dshap Technical Note: Streaming Dataset Provenance, Surrogate KNN-Shapley Valuation, and Merkle Escrow
 
-**Cryptographic data lineage, provable valuation, and on-chain settlement for training datasets.**
-
-> Data Shapley answers "what is this row worth?"; dshap answers "how do you prove it, how do you reproduce it, and how do you pay it out — on-chain."
+**Version:** 0.2.0  
+**License:** Apache-2.0  
+**Repository:** `https://github.com/arshmicrosoft-boop/dshap`
 
 ---
 
 ## Abstract
 
-Decentralized AI training networks (Bittensor subnets, Prime Intellect, Gensyn, Flock.io) reward GPU compute because matrix multiplication is deterministic and verifiable. Data contributors are not: they are either unpaid or rewarded naively by byte volume, which incentivizes spam, synthetic slop, and backdoor poisoning. Enterprises face the same crisis under the EU AI Act, which mandates cryptographic documentation of training-data lineage and copyright compliance.
+Decentralized data pipelines and machine learning teams need practical tools to (1) verify that a training dataset matches a committed cryptographic manifest without exhausting system memory, (2) estimate per-row data utility on labeled tasks without retraining models $O(2^N)$ times, and (3) distribute payments proportionally on-chain without rounding insolvency.
 
-dshap closes this gap with a three-layer platform:
+`dshap` implements a three-part engineering pipeline:
+1. **Bounded-Memory RFC 6962 Streaming (`dshap-core`):** Processes line-delimited datasets in 64 MiB `memmap2` windows using an $O(\log N)$ subtree accumulator (`MerkleAccumulator`), achieving ~300 MiB/s throughput in ~68 MB of resident memory with crash-recoverable frontier checkpoints.
+2. **Surrogate KNN-Shapley Valuation with First-Seen Deduplication:** Implements Jia et al.'s (2019) $O(M \cdot N \log N)$ backward recurrence for $K$-Nearest Neighbors classification and continuous regression surrogates, paired with timestamp-ordered first-seen deduplication and KNN label-consistency filtering.
+3. **Largest-Remainder EVM Escrow (`VerifiableDataEscrow.sol`):** Maps non-negative contributor utility vectors onto the discrete $10,000$-basis-point simplex via Hamilton's method and settles ERC-20 payouts against an OpenZeppelin sorted-pair `keccak256` Merkle tree gated by a challengeable `DatasetRegistry`.
 
-1. **Rust Core Engine** — Zero-copy, byte-windowed streaming ingestion (`memmap2` + `rayon`), exact KNN-Shapley valuation in `O(M·N log N)` via backward recurrence, and RFC 6962 Merkle commitments with keccak256 dual-topology for EVM compatibility.
-2. **On-Chain Registry & Escrow** — Solidity `DatasetRegistry` anchors dataset Merkle roots with challenge windows; `VerifiableDataEscrow` distributes rewards proportionally to Shapley basis points via Merkle inclusion proofs.
-3. **PyO3 Python Bindings** - The compiled `dshap_python` extension drops the engine into PyTorch DataLoaders and HuggingFace pipelines with two lines of code. Build from source with `maturin build`; PyPI publication (`dshap-engine`, `dshap-python`) is on the roadmap.
-
----
-
-## 1. The Problem: The Free-Rider & Poisoning Dilemma
-
-In decentralized training, compute is verifiable but data is not. A miner can submit:
-
-- **Synthetic slop**: LLM-generated text with zero information value
-- **Duplicate rows**: The same example uploaded 1,000 times to inflate byte-volume rewards
-- **Poisoned rows**: Subtly corrupted labels that implant backdoors into the final model
-
-Byte-volume reward schemes pay all three equally. Shapley values pay them correctly: synthetic slop and duplicates get near-zero marginal utility; poisoned rows get negative value.
-
-The catch: exact Shapley computation is `O(2^N)` — intractable beyond ~30 rows. Previous systems either use unverified heuristics or trust a central arbiter. dshap provides **sub-quadratic, cryptographically verifiable valuation**.
+This document specifies the mathematical formulations, system invariants, and explicit trust and threat boundaries of the implementation.
 
 ---
 
-## 2. The Breakthrough: Sub-Quadratic Verifiable Valuation
+## 1. Bounded-Memory RFC 6962 Streaming & Checkpoint Recovery
 
-### 2.1 Exact KNN-Shapley in O(M·N log N)
+### 1.1 Domain-Separated Tree Definition
+To prevent second-preimage attacks where a 64-byte leaf is confused with a concatenation of two 32-byte internal nodes, `dshap` follows RFC 6962 (Certificate Transparency) domain separation over SHA-256:
 
-For KNN utility (Jia et al., 2019), the value of coalition `S` for query `q` is:
+$$\text{Leaf}(r_i) = \text{SHA256}\big(\texttt{0x00} \parallel \text{canonical}(r_i)\big)$$
 
-$$
-\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,|S|)} \mathbf{1}\!\left[\, y_{\alpha_k(S,q)} = y_q \,\right]
-$$
+$$\text{Node}(L, R) = \text{SHA256}\big(\texttt{0x01} \parallel L \parallel R\big)$$
 
-where `α_k(S,q)` is the k-th nearest training point to `q` among `S`.
+where $\text{canonical}(r_i)$ strips trailing `\r\n` or `\n` delimiters so LF and CRLF files yield identical roots. For $N$ leaves where $N$ is not a power of two, the tree splits at the largest power of two strictly less than $N$: $k = 2^{\lfloor \log_2(N - 1) \rfloor}$.
 
-**Key insight**: The denominator is `K` unconditionally — not `min(K,|S|)`. This makes marginal contributions telescope into a backward recurrence:
+### 1.2 $O(\log N)$ Subtree Accumulator & Frontier Checkpoints
+Storing all leaf hashes in memory requires $O(N)$ RAM and makes periodic root checkpointing $O(N^2)$. Instead, `MerkleAccumulator` maintains a stack of complete binary subtree roots ("peaks") indexed by height $h \in [0, 64)$. Whenever two subtrees of equal height $h$ sit at the top of the stack, they are immediately folded into a single subtree of height $h + 1$:
 
-$$
-\begin{aligned}
-s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N} = y_{\text{test}}]}{N} \\
-s_{\alpha_i} &= s_{\alpha_{i+1}} + \bigl(\mathbf{1}[y_{\alpha_i}=y_{\text{test}}] - \mathbf{1}[y_{\alpha_{i+1}}=y_{\text{test}}]\bigr)\,\frac{\min(K,i)}{K\,i} \\
-\phi_{\alpha_i} &= s_{\alpha_i}
-\end{aligned}
-$$
-
-No binomial coefficients appear, so overflow at `N = 10^6` is structurally impossible. The recurrence is evaluated as one reverse cumulative sum per query batch — `O(M·N log N)` time, `O(N·B)` memory for batch `B`.
-
-**Boundary**: When `N < K`, the utility is additive and the closed form `φ_i = (1/K)·1[y_i = y_test]` applies exactly.
-
-### 2.2 Zero-Copy Ingestion at Scale
-
-A 50 GB JSONL file with 250M lines would allocate ~4 GB of heap just to store line fat pointers if collected upfront. dshap uses **byte-windowed zero-copy streaming**:
-
-- Memory-map the file (`memmap2`)
-- Process in 64 MB windows aligned to the last newline
-- Hash lines in parallel (`rayon` + BLAKE3 SIMD)
-- Heap stays strictly bounded at < 50 MB regardless of file size
-
-### 2.3 Checkpointed Resumability
-
-After every chunk, the Merkle root is appended to an append-only binary checkpoint log. A killed process at gigabyte 49 of 50 resumes from the last committed root without re-hashing.
+* **Space Complexity:** At most $\lfloor \log_2 N \rfloor + 1 \le 64$ hashes ($2\text{ KiB}$) are held in the accumulator for any dataset size $N < 2^{64}$.
+* **Crash Recovery (`checkpoint.rs`):** After each chunk, `dshap` writes the current record count, committed root, and the $\le 64$ subtree peaks to disk (`MerkleAccumulator::peaks()`). If a job is killed, `MerkleAccumulator::from_peaks()` restores the exact accumulator state and resumes hashing remaining chunks without re-reading prior bytes.
 
 ---
 
-## 3. The Settlement Layer: Cryptographic Lineage to Atomic Escrow
+## 2. Surrogate KNN-Shapley Valuation & Copycat Defense
 
-### 3.1 Dual Merkle Tree Topology
+### 2.1 Scope of the KNN Surrogate
+For a dataset $D = \{z_1, \dots, z_N\}$ and validation utility function $\nu: 2^D \to \mathbb{R}$, the Shapley value $\phi_i(\nu)$ is the unique attribution satisfying Efficiency, Symmetry, Dummy, and Additivity. Computing exact Shapley values by retraining a deep neural network requires $O(2^N)$ training runs.
 
-| Context | Hash | Leaf Format | Node Format | Purpose |
-|---------|------|-------------|-------------|---------|
-| Off-chain manifest | SHA-256 | `SHA256(0x00 \| row_hash)` | `SHA256(0x01 \| l \| r)` | RFC 6962, bit-compatible with Python `dshap.manifest` |
-| On-chain settlement | keccak256 | `keccak256(abi.encode(contributor, datasetId, shapleyBps))` | `keccak256(0x01 \| l \| r)` | Direct `MerkleProof.verify` gas efficiency on EVM |
+Following Jia et al. (2019), `dshap` replaces the downstream model with a **$K$-Nearest Neighbors surrogate** operating on feature or embedding vectors $x \in \mathbb{R}^d$ evaluated against a validation holdout set $Q = \{(x_{\text{val}}^{(j)}, y_{\text{val}}^{(j)})\}_{j=1}^M$.
 
-The Rust engine computes both topologies. The keccak256 tree is committed on-chain; the SHA-256 tree is the offline audit trail.
+> **Important Scope Limitation:** This yields exact Shapley values *for the KNN surrogate*, not for neural network gradient descent or RLHF policy optimization. It is effective when embeddings and labels/scores naturally capture task quality (e.g., classification, tabular curation, annotation, or preference scoring) and ineffective for unlabeled raw web scraping where freshness or provenance authenticity are the primary objectives.
 
-### 3.2 DatasetRegistry
+### 2.2 First-Seen Deduplication (`filter_first_seen_unique`)
+In open data markets, KNN-Shapley is vulnerable to **copycat and clone-account farming**: if an attacker copies a high-value row $x_i$ (or perturbs it within a small radius $\epsilon$) across $c$ Sybil accounts, the clones enter the top-$K$ neighborhood of validation queries and capture up to $\frac{c}{c+1}$ of the original author's payout. Simply dividing cluster payouts by $\frac{1}{c+1}$ still transfers $\frac{c}{c+1}$ of the reward to the copiers.
 
-Multi-dataset registry mapping `datasetId → {merkleRoot, owner, updatedAt, challenged}`:
+`dshap` resolves this by enforcing **Timestamp-Ordered First-Seen Priority *before* the KNN recurrence**:
+1. Training rows are ordered by their commitment timestamp (earliest first).
+2. Any row $j$ whose Euclidean distance to an earlier retained row $i < j$ satisfies $\|x_j - x_i\|_2 \le \epsilon$ is marked as a duplicate, removed from the candidate neighbor set $D_{\text{dedup}}$, and assigned $\phi_j = 0$.
+3. Only the surviving unique set $D_{\text{dedup}}$ of size $N' \le N$ participates in the KNN ranking and backward recurrence.
 
-- `registerDataset(datasetId, merkleRoot, owner)` — owner-only registration
-- `updateRoot(datasetId, newRoot, challengeWindow)` — root submission with challenge window
-- `challengeRoot(datasetId)` — anyone can open a dispute during the window
-- `verifyProof(datasetId, proof, leaf)` — on-chain Merkle verification
-- `resolveChallenge(datasetId, upheld)` — governance resolves disputes
+**Properties:**
+* The earliest author $i$ retains $100\%$ of the point's marginal value.
+* All later exact copies and $\epsilon$-ball clones receive $0\text{ bps}$ and cannot crowd honest neighbors out of the top-$K$ window.
+* Efficiency holds exactly over the deduplicated dataset: $\sum_{i=1}^N \phi_i = \nu(D_{\text{dedup}}) - \nu(\emptyset)$.
 
-### 3.3 VerifiableDataEscrow
+### 2.3 Backward Recurrence and Utility Kernels
+For each validation query $q = (x_{\text{val}}, y_{\text{val}})$, distances $\|x_i - x_{\text{val}}\|_2^2 = \|x_i\|_2^2 + \|x_{\text{val}}\|_2^2 - 2\langle x_i, x_{\text{val}}\rangle$ are computed over $D_{\text{dedup}}$ via blocked DGEMM (`matrixmultiply::dgemm`) and sorted in ascending order $\alpha_1, \dots, \alpha_{N'}$ (ties broken deterministically by index).
 
-Proportional payout contract:
+For any bounded utility kernel $u(y_i, y_{\text{val}})$ (`DiscreteMatch`, `ContinuousL1`, `GaussianRBF`, or `DirectScore`), the exact single-query Shapley values follow the backward recurrence:
 
-$$
-\text{payout} = \text{totalPool} \times \frac{\text{shapleyBps}}{\text{totalShapleyBps}}
-$$
+$$\phi_{\alpha_{N'}}(q) = \frac{u(y_{\alpha_{N'}}, y_{\text{val}})}{N'}$$
 
-Where `totalShapleyBps = 10,000` (guaranteed by the Largest Remainder Method). Contributors call:
+$$\phi_{\alpha_r}(q) = \phi_{\alpha_{r+1}}(q) + \frac{u(y_{\alpha_r}, y_{\text{val}}) - u(y_{\alpha_{r+1}}, y_{\text{val}})}{K} \cdot \frac{\min(K, r)}{r}, \quad r = N'-1, \dots, 1$$
 
-```
-claim(proof, contributor, datasetId, shapleyBps)
-```
+Averaging over $j = 1, \dots, M$ in parallel via Rayon with thread-local scratch buffers yields the global vector $\Phi = \frac{1}{M}\sum_{j=1}^M \phi(q^{(j)})$.
 
-The contract verifies the Merkle proof against the committed root, marks the contributor as claimed, and transfers their proportional reward.
-
-### 3.4 Largest Remainder Method (Hamilton Apportionment)
-
-Floating-point Shapley values cannot be sent on-chain. dshap normalizes them to exact integer basis points summing to 10,000:
-
-$$
-\begin{aligned}
-\text{raw}_i &= \frac{\phi'_i}{\sum_j \phi'_j} \times 10{,}000 \\
-\text{bps}_i &= \left\lfloor \text{raw}_i \right\rfloor \\
-\text{dust} &= 10{,}000 - \sum_i \text{bps}_i
-\end{aligned}
-$$
-
-Dust is distributed one point at a time to the largest fractional remainders, ties broken by contributor ID. This eliminates Solidity dust-lock and rounding-revert bugs that plague on-chain revenue splitters.
+### 2.4 Combining KNN-Shapley with Label-Consistency Filtering
+Empirical testing on noisy social/scraped datasets shows that negative KNN-Shapley values alone catch only a fraction of mislabeled or spam rows when the validation neighborhood is sparse. In production pipelines (`examples/bittensor_validator_hook.py`), `dshap` pairs KNN-Shapley with a direct **KNN label-consistency check** (zeroing rows whose label disagrees with their $K$ nearest validation neighbors) before aggregating payouts per contributor.
 
 ---
 
-## 4. Python Integration
+## 3. Multi-Validator Aggregation & On-Chain Settlement
 
-```python
-import dshap_python as dshap
+### 3.1 Trimmed Aggregation and Holdout Trust (`aggregate.py`)
+Because KNN-Shapley scores depend on the validation holdout set $Q$, a single validator choosing $Q$ has unilateral control over payouts. When $V$ validators independently score contributors against separate holdout sets $Q_1, \dots, Q_V$, `trimmed_aggregate` computes the coordinate-wise $\alpha$-trimmed mean (discarding the lowest $\lfloor \alpha V \rfloor$ and highest $\lfloor \alpha V \rfloor$ scores per contributor).
 
-# 1. Stream a 50 GB dataset with bounded memory
-root, count = dshap.streaming_ingest("data.jsonl", records_per_chunk=10_000, solidity_compatible=True)
+* **Bounded Sensitivity:** Trimming prevents a colluding minority ($< \alpha V$ validators) from arbitrarily inflating a contributor's score, bounding their maximum impact to the inter-quantile spread of the honest validators. When honest validators have non-zero variance, a colluding validator can still shift allocations within that honest spread (e.g., $\sim 100\text{ bps}$ in 5-validator tests).
 
-# 2. Build escrow plan from dshap-engine output
-plan = dshap.build_escrow_plan_py(
-    "values.json", "manifest.json",
-    dataset_id="dataset-1",
-    token="0x...",
-    total_pool=1_000_000_000_000_000_000,  # 1e18 wei
-)
+### 3.2 Hamilton Apportionment (`bridge.rs`)
+To map continuous scores $\Phi \in \mathbb{R}^N$ into integer basis points for smart contract settlement:
+1. Negative and zero scores are clipped: $\tilde{\Phi}_i = \max(0, \Phi_i)$.
+2. If $\sum_{i=1}^N \tilde{\Phi}_i = 0$, all contributors receive $0\text{ bps}$ (no equal-split fallback).
+3. Otherwise, exact quotas $q_i = 10,000 \cdot \frac{\tilde{\Phi}_i}{\sum_j \tilde{\Phi}_j}$ are split into integer floors $\lfloor q_i \rfloor$ and fractional remainders $r_i = q_i - \lfloor q_i \rfloor$.
+4. The residual $R = 10,000 - \sum_{i=1}^N \lfloor q_i \rfloor$ is distributed by awarding $+1\text{ bps}$ to the $R$ contributors with the largest remainders $r_i$ (tie-broken by ascending index).
 
-# 3. Verify a Merkle proof off-chain
-valid = dshap.verify_merkle_proof(entry["leaf_hash"], proof, plan["merkle_root"])
-```
+### 3.3 Dual-Tree Separation and Solidity Escrow (`contracts/`)
+Off-chain dataset manifests use `Rfc6962Sha256Root`, while on-chain ERC-20 settlement (`VerifiableDataEscrow.sol`) uses `OzKeccak256Root`:
+* **Leaf Construction:** Requires a validated 20-byte Ethereum address (`0x...`) per contributor and computes the double-hashed ABI leaf expected by OpenZeppelin `MerkleProof.verify`:
+  $$\text{Leaf}_i = \text{keccak256}\big(\text{keccak256}(\text{abi.encode}(\text{contributor}_i, \text{datasetId}, \text{bps}_i))\big)$$
+* **Internal Nodes:** Commutative sorted-pair hashing $\text{keccak256}(\min(L, R) \parallel \max(L, R))$.
+* **Dispute & Solvency Guards:** `VerifiableDataEscrow` queries `DatasetRegistry.sol` to verify the dataset root is registered and not under an active or upheld challenge, enforces `totalShapleyBps == 10000`, and restricts `withdrawUnclaimed()` until after `claimDeadline`.
 
----
-
-## 5. Benchmarks
-
-| Operation | Throughput | Memory |
-|-----------|------------|--------|
-| Merkle tree (RFC 6962) | ~1M leaves/sec | O(N) |
-| Exact KNN-Shapley (5k × 500 × 64d) | ~200 ms | O(N·B) |
-| Windowed streaming (BLAKE3) | ~2 GiB/sec | < 50 MB |
-
-Run `cargo bench --bench dshap_benchmarks` for live numbers on your hardware. Criterion HTML reports at `target/criterion/report/index.html`.
+### 3.4 Zero-Knowledge Prototype Status (`zk/`)
+The repository includes a Noir circuit (`zk/src/main.nr`) and companion contract (`ZkVerifiableDataEscrow.sol`) illustrating how Poseidon commitments and nullifiers can decouple a claimant's payout address from their leaf index. In `v0.2.0`, this path is an **unwired specification**: witness generation in Rust and live `UltraVerifier.sol` deployment are planned for a future release.
 
 ---
 
-## 6. Roadmap
+## References
 
-| Phase | Deliverable | Status |
-|-------|-------------|--------|
-| 1 | Rust core: Merkle, KNN-Shapley, hashing | ✅ Done |
-| 2 | PyO3 bindings: `dshap_python` extension | ✅ Done (source build; PyPI pending) |
-| 3 | Solidity escrow + registry | ✅ Done |
-| 4 | Byte-windowed streaming (OOM fix) | ✅ Done |
-| 5 | criterion benchmarks | ✅ Done |
-| 6 | Arbitrum Sepolia deployment | 📋 Scripts ready |
-| 7 | Zero-knowledge claim privacy | 📋 Planned |
-| 8 | Bittensor subnet integration | 📋 Planned |
-
----
-
-## 7. Adoption Targets
-
-- **Bittensor subnets**: Eliminate synthetic/poisoned miner data with pre-training verification
-- **Decentralized compute** (Prime Intellect, Gensyn, Flock.io): Pre-flight data verification before GPU training
-- **Enterprise AI (EU AI Act)**: Cryptographic audit logs for training-data lineage and copyright compliance
-- **AI data marketplaces**: Provable attribution and automated escrow payouts
-
----
-
-## License
-
-MIT. See `LICENSE`.
-
----
-
-*Built by a 14-year-old engineer. The age is not the argument. The argument is the test suite, the determinism contract, and the fact that every approximation to a well-defined game is checked against brute force.*
+1. R. Jia et al., "Efficient Task-Specific Data Valuation for Nearest Neighbor Algorithms," *PVLDB*, vol. 12, no. 11, pp. 1610–1623, 2019.
+2. B. Laurie, A. Langley, and E. Kasper, "Certificate Transparency," *RFC 6962*, IETF, 2013.

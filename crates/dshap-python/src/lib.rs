@@ -8,7 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use dshap_core::{DshapCoreError, MerkleTree, UtilityKernel, hash, ingest, knn, merkle, provenance};
+use dshap_core::{DshapCoreError, MerkleTree, Rfc6962Sha256Root, UtilityKernel, hash, ingest, knn, merkle, provenance};
 
 /// Helper: convert any DshapCoreError into a PyValueError.
 fn core_err_to_py(err: DshapCoreError) -> PyErr {
@@ -153,7 +153,8 @@ fn compute_merkle_root(row_hashes: Bound<'_, PyList>) -> PyResult<String> {
                 .map_err(|e| PyValueError::new_err(format!("row hash must be a string: {e}")))
         })
         .collect::<PyResult<Vec<_>>>()?;
-    merkle::merkle_root(&hashes).map_err(core_err_to_py)
+    let root: Rfc6962Sha256Root = merkle::merkle_root(&hashes).map_err(core_err_to_py)?;
+    Ok(root.to_hex())
 }
 
 /// Generate a Merkle inclusion proof for the row at `index`.
@@ -196,7 +197,8 @@ fn verify_merkle_proof(row_sha256: &str, proof: &PyMerkleProof, root: &str) -> P
             .collect(),
         root: proof.root.clone(),
     };
-    merkle::verify_inclusion(row_sha256, &core_proof, root).map_err(core_err_to_py)
+    let root = Rfc6962Sha256Root::from_hex(root).map_err(core_err_to_py)?;
+    merkle::verify_inclusion(row_sha256, &core_proof, &root).map_err(core_err_to_py)
 }
 
 /// Build a MerkleTree from pairs of (row_id, row_sha256) and return root.
@@ -211,7 +213,7 @@ fn build_merkle_tree(pairs: Bound<'_, PyList>) -> PyResult<(String, Vec<String>)
     }
     let tree = MerkleTree::build(vec).map_err(core_err_to_py)?;
     let ids: Vec<String> = tree.row_ids.clone();
-    Ok((tree.root, ids))
+    Ok((tree.root.to_hex(), ids))
 }
 
 /// Hash every line of a file using BLAKE3. Returns list of (index, hex_hash).
@@ -432,7 +434,8 @@ fn streaming_ingest_windowed(
 fn stream_merkle_root_py(path: &str, window_mb: Option<usize>) -> PyResult<(String, usize)> {
     let std_path = std::path::Path::new(path);
     let window_bytes = window_mb.map(|mb| mb * 1024 * 1024);
-    provenance::stream_merkle_root(std_path, window_bytes).map_err(core_err_to_py)
+    let (root, count) = provenance::stream_merkle_root(std_path, window_bytes).map_err(core_err_to_py)?;
+    Ok((root.to_hex(), count))
 }
 
 /// Build an escrow plan from values.json and manifest.json.

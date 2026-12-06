@@ -1,216 +1,119 @@
 # dshap
 
-**Verifiable data provenance and exact Shapley settlement for AI training data — Rust core, PyO3 bindings, on-chain escrow.**
-
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-2024%20edition-orange.svg)
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB.svg)
 ![Foundry](https://img.shields.io/badge/Foundry-tested-black.svg)
 
-| End-to-end | Measured |
-| :--- | :--- |
-| 10 GiB JSONL → RFC 6962 Merkle root | **33.6 s** · 304.6 MiB/s sustained |
-| Ingestion + leaf hash vs pure Python | **8.5×** faster |
-| Exact KNN-Shapley (4,000 × 400 × 64d) | **14.1×** faster |
+**High-throughput RFC 6962 dataset fingerprinting, exact KNN-Shapley valuation, and EVM Merkle escrow.**
 
-Measured on a 12th-gen Intel i5-1235U, Windows 11, 7.73 GiB RAM.
-Median-of-N, conservative numbers. Method and raw JSON: [`BENCHMARKS.md`](BENCHMARKS.md).
+`dshap` is a Rust and Python toolkit for dataset provenance and contributor payout calculation on labeled or scored datasets. It combines a bounded-memory streaming Merkle engine (`dshap-core`), a Python data valuation and pruning engine (`dshap-engine`), PyO3 bindings (`dshap-python`), and Solidity escrow contracts (`contracts/`).
 
-## Guided setup
+---
 
-One command checks your machine, installs exactly what the lockfile pins, builds the extension, and proves it works:
+## What It Does (and What It Doesn't)
 
-```bash
-python setup.py                  # checks prerequisites, builds, smoke-tests
-python setup.py --check-only     # report only, changes nothing
-python setup.py --yes            # non-interactive (CI, fresh clones)
-python setup.py --skip-contracts # skip the Foundry/Noir section
-```
-
-What it does, in order:
-
-- **Checks prerequisites** — Python ≥ 3.11, `cargo`/`rustc`, `uv` (falls back to plain pip + `.venv`), `git`; warns (not fails) on missing optional `forge` (contracts) and `nargo` (ZK circuit).
-- **Syncs dependencies** — `uv sync --frozen --extra api`, byte-identical to CI.
-- **Builds the extension** — `maturin build --release` → wheel installed into the environment.
-- **Smoke-tests it** — imports `dshap_python` and computes a real `stream_merkle_root_py` root; exits non-zero if anything is broken.
-- **Contracts** — if `forge` is on PATH, installs OpenZeppelin into `contracts/lib/` and runs `forge build`.
-
-`setup.py` is a bootstrapper, not the package build backend — wheels are built by hatchling + maturin (see `pyproject.toml`). Manual equivalent: `uv sync --frozen --extra api && uv pip install maturin && uv run maturin build --release --manifest-path crates/dshap-python/Cargo.toml --out dist && uv pip install dist/*.whl`.
-
-## Quickstart
-
-```python
-import dshap_python as dshap
-
-# 1. Manifest commitment: JSONL -> RFC 6962 SHA-256 root, O(log N) memory
-root, n_rows = dshap.stream_merkle_root_py("train.jsonl", window_mb=64)
-
-# 2. Content-addressed proof: BLAKE3 row hashes -> inclusion proof for row 42
-row_hashes = [h for _, h in dshap.hash_file_lines("train.jsonl")]
-commit = dshap.compute_merkle_root(row_hashes)
-proof = dshap.generate_merkle_proof(row_hashes, 42)
-assert dshap.verify_merkle_proof(row_hashes[42], proof, commit)
-
-# 3. Exact KNN-Shapley valuation: O(M*N*log N), no 2^N enumeration
-phi = dshap.knn_shapley_py(X.ravel(), y, n, d, Q.ravel(), qy, m, d, k=10).phi
-```
-
-`stream_merkle_root_py` is the SHA-256 manifest commitment; `hash_file_lines` is BLAKE3 content addressing. They are **separate trees by design** — do not compare their roots.
+| Capability | What is guaranteed | Scope & Limitations |
+| :--- | :--- | :--- |
+| **Dataset Provenance** (`merkle.rs`, `stream.rs`) | Recomputable RFC 6962 SHA-256 Merkle roots and inclusion proofs at ~300 MiB/s with $O(\log N)$ accumulator state (~68 MB RSS) and crash-recoverable frontier checkpoints. | Proves *which* bytes were committed and *when*. Does not judge data quality on its own. |
+| **KNN-Shapley Valuation** (`knn.rs`, `src/dshap/knn/`) | Computes exact Shapley values (to $\sim 10^{-16}$ against brute force) for a $K$-Nearest Neighbors surrogate model in $O(M \cdot N \log N)$ time (Jia et al., 2019) across classification and continuous regression targets. | Exact for the **KNN surrogate over embeddings/features**, not for downstream neural network weight updates or RLHF training dynamics. Best suited for labeled, annotation, or preference datasets. |
+| **Copycat & Spam Filtering** (`bittensor_validator_hook.py`) | Timestamp-ordered **first-seen deduplication** (`sybil_epsilon`) zeroes exact copies and $\epsilon$-ball near-duplicates so the earliest submitter keeps 100% of the cluster score. Paired with a KNN label-consistency check for mislabeled rows. | Heavy semantic rewrites that land outside the embedding distance threshold $\epsilon$ can still evade geometric deduplication. |
+| **Validator Aggregation** (`aggregate.py`) | Coordinate-wise $\alpha$-trimmed mean across multiple validators' holdout sets, followed by Hamilton largest-remainder apportionment to $10,000\text{ bps}$. | **Reduces and bounds** the influence of a $<\alpha$ colluding minority to the spread of honest validators; does **not** make colluder influence zero when honest scores vary. Whoever chooses the holdout set $Q$ controls the valuation. |
+| **On-Chain Escrow** (`VerifiableDataEscrow.sol`, `DatasetRegistry.sol`) | Enforces that ERC-20 payouts match a committed OpenZeppelin `keccak256` Merkle tree (`OzKeccak256Root`), gated by `DatasetRegistry` challenge finality and a claim deadline. | Proves payouts match the committed score tree; does **not** cryptographically prove on-chain that off-chain Shapley scores were computed honestly. |
 
 ---
 
 ## Architecture
 
-```mermaid
-flowchart LR
-    A[Raw JSONL] --> B[Rust Core]
-    B --> C[PyO3 Shapley]
-    B --> D[RFC 6962 Root]
-    C --> E[Noir ZK]
-    D --> F[Solidity Escrow]
-    E --> F
-```
-
-- **Rust Core + RFC 6962** — `memmap2` zero-copy windows, `rayon` SHA-256 leaves, `O(log N)` carry; `leaf = SHA256(0x00‖row)`, `node = SHA256(0x01‖l‖r)`.
-- **PyO3 Shapley** — exact KNN-Shapley via Jia et al. (2019) Theorem 1; backward recurrence in `O(M·N log N)`, no subset enumeration.
-- **Noir ZK** — Poseidon Merkle path plus `nullifier = Poseidon(secret, datasetId)`; identity and leaf index stay private.
-- **Solidity Escrow** — Hamilton basis-point apportionment (`Σ = 10,000`), claims gated by inclusion proofs and spent nullifiers.
-
----
-
-## Repository layout
-
 ```text
-dshap/
-├── crates/
-│   ├── dshap-core/            # Merkle, KNN-Shapley, hashing, streaming ingest
-│   └── dshap-python/          # PyO3 bindings (dshap_python)
-├── src/dshap/                 # Python engine: manifest, CLI, jobs, pruning
-├── contracts/src/             # DatasetRegistry, VerifiableDataEscrow, ZkVerifiableDataEscrow
-├── zk/src/main.nr             # Noir anonymous-claim circuit
-├── crates/dshap-core/benches/ # Criterion suite
-├── examples/                  # Bittensor validator hook, provenance pipeline
-└── docs/                      # MATH.md, SECURITY.md, ARCHITECTURE.md, MANIFEST.md
+Raw Dataset (JSONL / CSV)
+   │
+   ├─► [1. Provenance: crates/dshap-core/src/merkle.rs & stream.rs]
+   │     • 64 MiB memmap2 windows + Rayon parallel hashing
+   │     • O(log N) MerkleAccumulator (max 64 subtree peaks in RAM)
+   │     • Outputs typed Rfc6962Sha256Root ("rfc6962-sha256:0x...")
+   │
+   ├─► [2. Valuation Pipeline: crates/dshap-core/src/knn.rs & src/dshap/]
+   │     • Stage A: Timestamp-ordered first-seen deduplication (sybil_epsilon)
+   │     • Stage B: KNN label-consistency filter (flags mislabeled rows)
+   │     • Stage C: Blocked DGEMM distance matrix + O(M · N log N) recurrence
+   │     • Outputs per-row Shapley vector φ and manifest-bound values.json
+   │
+   └─► [3. Settlement Bridge: crates/dshap-core/src/provenance/bridge.rs & contracts/]
+         • Hamilton (Largest Remainder) apportionment to 10,000 bps (0 if utility ≤ 0)
+         • Builds OpenZeppelin sorted-pair keccak256 tree (OzKeccak256Root)
+         • VerifiableDataEscrow.sol verifies proofs against DatasetRegistry.sol
 ```
 
-## Problem → answer
-
-| Problem | dshap's answer |
-| :--- | :--- |
-| Data poisoning | Merkle commitments pin exact rows; negative Shapley flags toxic data |
-| `O(2^N)` exact Shapley | Jia et al. recurrence → `O(M·N log N)` |
-| MEV front-running | Payout bound to `recipient`; Poseidon nullifier |
-| Double-claiming | Deterministic nullifier spent once on-chain |
-| Unfair compensation | Shapley: efficiency, symmetry, dummy, additivity |
-| Opaque payouts | Manifest committed; anyone recomputes the root offline |
-| Gigabyte files OOM | 64 MiB windows + `O(log N)` subtree state |
+### Compile-Time Domain Separation (`types.rs`)
+To prevent mixing off-chain manifest roots with on-chain settlement roots, `dshap-core` uses distinct `#[repr(transparent)]` root types with URN prefixes:
+* `Rfc6962Sha256Root` (`rfc6962-sha256:0x...`) — RFC 6962 (`0x00` leaf / `0x01` node) SHA-256 tree for dataset manifests.
+* `OzKeccak256Root` (`oz-keccak256:0x...`) — Double-hashed ABI-encoded leaf + sorted-pair `keccak256` tree for `VerifiableDataEscrow.sol`.
+* `Blake3ContentHash` (`blake3:0x...`) — Content hash for fast line deduplication.
+* `PoseidonBn254Root` (`zk-poseidon:0x...`) — BN254 Poseidon root type for ZK circuit development.
 
 ---
 
-## Mathematics & threat model
+## Benchmarks
 
-<details>
-<summary><b>Exact KNN-Shapley in O(M·N log N)</b></summary>
+Measured via `scripts/bench_vs_python.py` and `cargo bench`:
 
-Utility (Jia et al. 2019, eq. 5), with $K$ fixed:
-
-```math
-\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,|S|)} \mathbf{1}\!\left[\, y_{\alpha_k(S)} = y_{\mathrm{test}} \,\right]
-```
-
-Because the denominator is $K$ unconditionally, marginal contributions telescope into a backward recurrence over the sorted neighbour list:
-
-```math
-\begin{aligned}
-s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N}=y_{\mathrm{test}}]}{N} \\
-s_{\alpha_i} &= s_{\alpha_{i+1}} + \bigl(\mathbf{1}[y_{\alpha_i}=y_{\mathrm{test}}] - \mathbf{1}[y_{\alpha_{i+1}}=y_{\mathrm{test}}]\bigr)\,\frac{\min(K,i)}{K\,i}
-\end{aligned}
-```
-
-Efficiency holds: $\sum_i \phi_i = \nu(\text{full}) - \nu(\emptyset)$. The $N \lt K$ branch uses the additive closed form $\phi_i = \mathbf{1}[y_i=y_{\mathrm{test}}]/K$. No binomial coefficients, so no overflow at $N = 10^6$. Cost: one sort $O(N \log N)$ plus one cumulative sum per query $\to O(M \cdot N \log N)$.
-
-</details>
-
-<details>
-<summary><b>RFC 6962 Merkle inclusion soundness</b></summary>
-
-$$
-\begin{aligned}
-\mathrm{leaf}(\text{row}) &= \mathrm{SHA256}\!\left(0x00 \,\|\, \text{row\_sha256}\right) \\
-\mathrm{node}(l, r) &= \mathrm{SHA256}\!\left(0x01 \,\|\, l \,\|\, r\right)
-\end{aligned}
-$$
-
-The tree splits at the largest power of two below the leaf count, matching RFC 6962 §2.1. A proof is the sibling path of length $\lceil \log_2 N \rceil$; verification recomputes $\text{root}'$ bottom-up and accepts iff $\text{root}' = \text{root}$. Forging a proof requires a SHA-256 second preimage. The `0x00`/`0x01` prefixes domain-separate leaves from internal nodes, preventing leaf-as-node confusion. The Rust root is bit-identical to Python `dshap.manifest.merkle_root`.
-
-</details>
-
-<details>
-<summary><b>Hamilton apportionment with no dust lock</b></summary>
-
-Raw values $\phi_i \ge 0$ are scaled and floored to integer basis points:
-
-$$
-\begin{aligned}
-q_i &= \left\lfloor \frac{\phi_i \cdot 10000}{\sum_j \phi_j} \right\rfloor \\
-r_i &= (\phi_i \cdot 10000) \bmod \sum_j \phi_j
-\end{aligned}
-$$
-
-Dust $10000 - \sum_i q_i$ is awarded one point at a time to the largest remainders (ties by index). Since $\sum_i q_i \le 10000$ and each $r_i < \sum_j \phi_j$, the loop terminates with a total of exactly $10000$. No wei is locked; error per contributor is at most one basis point.
-
-</details>
-
-<details>
-<summary><b>Threat model</b></summary>
-
-| Adversary | Capability | Defence |
-| :--- | :--- | :--- |
-| Poisoner | Injects toxic rows | Merkle pins bytes; negative Shapley flags them |
-| Forger | Fabricates inclusion proof | SHA-256 second-preimage hardness |
-| Replayer | Reuses a valid claim | Nullifier spent once on-chain |
-| Front-runner | Copies a pending claim | Payout bound to `recipient` |
-| Tamperer | Rewrites a miner shard | Streaming root mismatch → zero weight |
-
-</details>
+| Workload | Pure Python | Vectorized NumPy (`dshap.knn.exact`) | `dshap-core` (Rust) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| **1M Rows Ingestion + RFC 6962 Root (92.5 MB)** | ~30 MiB/s | — | **~300 MiB/s (9.9×)** | Multi-core Rayon (~3.8× on 1 core, ~4.9× on 2 cores). Flat ~68 MB RSS up to 10 GiB. |
+| **Exact KNN-Shapley (4,000 × 400 × 64d)** | 14.1× slower (scalar loop) | **1.0× (parity)** | **1.0× (parity)** | Both use blocked GEMM (`OpenBLAS` vs `matrixmultiply::dgemm`). Rust uses $O(N)$ per-thread scratch instead of NumPy's $O(M \cdot N)$ `argsort` matrix. |
 
 ---
 
-## Verify it
+## Quickstart
 
+### 1. Build & Test
 ```bash
-python setup.py --check-only              # environment sanity check
-cargo test --workspace                    # 42 Rust tests
-cargo clippy -p dshap-core -- -D warnings # lint gate
-python -m pytest                          # 189 Python tests
-cd contracts
-forge install OpenZeppelin/openzeppelin-contracts@v5.0.0 --no-git
-forge test --fuzz-runs 10000              # 15 Foundry tests
+# Build Rust core and PyO3 bindings
+cargo test --workspace --release
+maturin develop --manifest-path crates/dshap-python/Cargo.toml --release
+
+# Run Python test suite
+pytest tests/
+
+# Run Solidity Foundry test suite (requires Foundry)
+cd contracts && forge test
 ```
 
-## Documentation
+### 2. Stream a Dataset Root with Crash-Safe Checkpointing
+```python
+from dshap_rust import streaming_ingest
 
-- [`LITEPAPER.md`](LITEPAPER.md) — system design and economic model
-- [`BENCHMARKS.md`](BENCHMARKS.md) — methodology, hardware, raw results
-- [`docs/MATH.md`](docs/MATH.md) — proofs and complexity analysis
-- [`docs/SECURITY.md`](docs/SECURITY.md) — adversarial review
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — component boundaries
+# Computes RFC 6962 root in O(log N) memory and checkpoints subtree peaks
+root_urn, row_count = streaming_ingest("train.jsonl", records_per_chunk=100_000, solidity_compatible=False)
+print(f"Processed {row_count} rows -> {root_urn}")
+```
 
-## Roadmap
+### 3. Score Multi-Row Miner Submissions (4-Stage Bittensor Validator Pipeline)
+```bash
+python examples/bittensor_validator_hook.py
+```
+The validator plugin (`DshapBittensorScorer`) runs:
+1. **Shard Provenance Check:** Slashes miners whose file does not match their committed Merkle root.
+2. **First-Seen Deduplication (`sybil_epsilon`):** Orders submissions by commitment timestamp; copies and near-duplicates within $\epsilon$ are excluded from the $K$-neighborhood and receive `0 bps`.
+3. **Label-Consistency Check:** Zeroes rows whose labels disagree with their nearest validation neighbors.
+4. **KNN-Shapley Apportionment:** Aggregates positive utility per miner UID and normalizes to $10,000\text{ bps}$.
 
-- [x] Rust core: RFC 6962 Merkle, exact KNN-Shapley, streaming ingest
-- [x] PyO3 bindings (`dshap_python`) with bit-compatible roots
-- [x] Solidity escrow + Foundry tests (incl. fuzz invariants)
-- [x] Deploy script validated end-to-end on local Anvil (chain 31337)
-- [x] Byte-windowed streaming: 64 MiB window, `O(log N)` state
-- [x] Criterion suite + end-to-end benchmark (10 GiB → 33.6 s)
-- [x] Noir ZK circuit compiles + witness test passes (
-argo test); proving/verifier deployment not wired
-- [x] Bittensor validator scoring hook
-- [ ] Deploy `DatasetRegistry` to Arbitrum Sepolia (no live address yet)
-- [ ] Publish wheels to PyPI (`dshap-engine`, `dshap-python`)
-- [ ] Grant applications: Arbitrum Stylus, Filecoin
+---
+
+## Implementation Status
+
+| Component | Status | Verification |
+| :--- | :---: | :--- |
+| **Rust RFC 6962 Streaming & Checkpoint Resume** (`merkle.rs`, `stream.rs`) | **Implemented** | Unit, proptest fuzz, and killed-job resume tests passing |
+| **Exact KNN-Shapley + Continuous Kernels + First-Seen Dedup** (`knn.rs`, `exact.py`) | **Implemented** | Matches brute-force enumeration to $\sim 10^{-16}$ |
+| **4-Stage Bittensor Validator Plugin** (`examples/bittensor_validator_hook.py`) | **Implemented** | 5 regression tests in `tests/test_bittensor_hook.py` |
+| **Solidity `DatasetRegistry` & `VerifiableDataEscrow`** (`contracts/`) | **Local Anvil Tested** | 15 Foundry unit & fuzz tests passing; **not yet deployed to live L2 testnet/mainnet** |
+| **Noir ZK Anonymous Escrow** (`zk/src/main.nr`, `ZkVerifiableDataEscrow.sol`) | **Prototype / Unwired** | Circuit and contract templates written; **no witness generator or live `UltraVerifier.sol` wired end-to-end** |
+| **PyPI Package Release** (`.github/workflows/publish.yml`) | **Configured** | OIDC workflow ready; wheels not yet published to PyPI |
+
+---
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE).
+Licensed under the **Apache License, Version 2.0**. See [`LICENSE`](LICENSE) for details.
