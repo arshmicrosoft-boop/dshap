@@ -8,7 +8,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 
-use dshap_core::{DshapCoreError, MerkleTree, hash, ingest, knn, merkle, provenance};
+use dshap_core::{DshapCoreError, MerkleTree, UtilityKernel, hash, ingest, knn, merkle, provenance};
 
 /// Helper: convert any DshapCoreError into a PyValueError.
 fn core_err_to_py(err: DshapCoreError) -> PyErr {
@@ -90,6 +90,7 @@ struct PyKNNShapleyResult {
     estimated_peak_bytes: usize,
     branch: String,
     nu_full: f64,
+    kernel: String,
 }
 
 #[pymethods]
@@ -129,6 +130,10 @@ impl PyKNNShapleyResult {
     #[getter]
     fn nu_full(&self) -> f64 {
         self.nu_full
+    }
+    #[getter]
+    fn kernel(&self) -> String {
+        self.kernel.clone()
     }
     fn __repr__(&self) -> String {
         format!(
@@ -243,9 +248,26 @@ fn blake3_hex(data: &[u8]) -> String {
     hash::blake3_hex(data)
 }
 
+fn build_py_result(result: knn::KNNShapleyResult) -> PyKNNShapleyResult {
+    PyKNNShapleyResult {
+        phi: result.phi,
+        n: result.n,
+        n_queries: result.n_queries,
+        k: result.k,
+        query_batch_size: result.query_batch_size,
+        estimated_peak_bytes: result.estimated_peak_bytes,
+        branch: result.branch,
+        nu_full: result.nu_full,
+        kernel: result.kernel,
+    }
+}
+
 /// Compute exact KNN-Shapley values.
+///
+/// `sybil_epsilon` (optional) discounts the payout of near-duplicate
+/// neighbours within euclidean distance `eps` (Sybil-cluster resistance).
 #[pyfunction]
-#[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0))]
+#[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, sybil_epsilon=None))]
 fn knn_shapley_py(
     train: Vec<f64>,
     train_labels: Vec<i64>,
@@ -259,32 +281,83 @@ fn knn_shapley_py(
     query_batch_size: Option<usize>,
     max_queries: Option<usize>,
     seed: u64,
+    sybil_epsilon: Option<f64>,
 ) -> PyResult<PyKNNShapleyResult> {
-    let result = knn::knn_shapley(
+    let train_f: Vec<f64> = train_labels.iter().map(|&v| v as f64).collect();
+    let query_f: Vec<f64> = query_labels.iter().map(|&v| v as f64).collect();
+    let result = knn::knn_shapley_with_utility(
         &train,
-        &train_labels,
+        &train_f,
         n,
         dim,
         &queries,
-        &query_labels,
+        &query_f,
         m,
         query_dim,
         k,
         query_batch_size,
         max_queries,
         seed,
+        UtilityKernel::DiscreteMatch,
+        sybil_epsilon,
     )
     .map_err(core_err_to_py)?;
-    Ok(PyKNNShapleyResult {
-        phi: result.phi,
-        n: result.n,
-        n_queries: result.n_queries,
-        k: result.k,
-        query_batch_size: result.query_batch_size,
-        estimated_peak_bytes: result.estimated_peak_bytes,
-        branch: result.branch,
-        nu_full: result.nu_full,
-    })
+    Ok(build_py_result(result))
+}
+
+/// Compute exact KNN-Shapley values with continuous (float) targets and a
+/// selectable utility kernel.
+///
+/// `kernel` selects the utility kernel:
+///   * `"discrete"` (default) — 1 if the target matches, else 0 (classification)
+///   * `"l1:<scale>"` — max(0, 1 - |y_i - y_val| / scale) for regression targets
+///   * `"rbf:<gamma>"` — exp(-gamma * (y_i - y_val)^2)
+///   * `"direct"` — `train_targets` ARE the per-row utilities u(z_i, z_val)
+///     (e.g. RLHF rewards, validation-loss deltas, TRAK scores)
+///
+/// `sybil_epsilon` (optional) discounts near-duplicate neighbours within
+/// euclidean distance `eps`.
+#[pyfunction]
+#[pyo3(signature = (train, train_targets, n, dim, queries, query_targets, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, kernel=None, sybil_epsilon=None))]
+#[allow(clippy::too_many_arguments)]
+fn knn_shapley_utility_py(
+    train: Vec<f64>,
+    train_targets: Vec<f64>,
+    n: usize,
+    dim: usize,
+    queries: Vec<f64>,
+    query_targets: Vec<f64>,
+    m: usize,
+    query_dim: usize,
+    k: usize,
+    query_batch_size: Option<usize>,
+    max_queries: Option<usize>,
+    seed: u64,
+    kernel: Option<String>,
+    sybil_epsilon: Option<f64>,
+) -> PyResult<PyKNNShapleyResult> {
+    let kernel = match kernel.as_deref() {
+        None => UtilityKernel::DiscreteMatch,
+        Some(spec) => UtilityKernel::from_spec(spec).map_err(core_err_to_py)?,
+    };
+    let result = knn::knn_shapley_with_utility(
+        &train,
+        &train_targets,
+        n,
+        dim,
+        &queries,
+        &query_targets,
+        m,
+        query_dim,
+        k,
+        query_batch_size,
+        max_queries,
+        seed,
+        kernel,
+        sybil_epsilon,
+    )
+    .map_err(core_err_to_py)?;
+    Ok(build_py_result(result))
 }
 
 /// Return `min(K, i) / i / K` for `i = 1 .. n-1`.
@@ -393,6 +466,7 @@ fn dshap_python(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(pyo3::wrap_pyfunction!(sha256_hex, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(blake3_hex, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(knn_shapley_py, m)?)?;
+    m.add_function(pyo3::wrap_pyfunction!(knn_shapley_utility_py, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(knn_ratio_vector_py, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(streaming_ingest, m)?)?;
     m.add_function(pyo3::wrap_pyfunction!(streaming_ingest_windowed, m)?)?;

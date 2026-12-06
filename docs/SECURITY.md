@@ -187,6 +187,58 @@ corpus with different models will produce different roots, and nothing will
 flag that as an error. This is a silent failure mode, document it as such in
 any integration guide.
 
+## 13. Validator holdout centralization & multi-validator aggregation
+
+**The honest one-liner: a holdout set is a secret held by one party; whoever
+holds it can steer payouts.**
+
+Producing a basis-point vector requires evaluating neighbours against a set of
+validation queries `(Q, q_y)`. If one validator chooses `Q`, it can favour its
+own contributors; if `Q` is static and public, contributors overfit to it
+(Goodhart's law). Revealing it after commitment is not enough if the revealing
+party can still bias its scoring of other contributors.
+
+Mitigations, in increasing order of strength:
+
+1. **Commit-reveal holdout epochs.** Miners commit dataset Merkle roots at
+   block `T0`; only after `T0` closes do validators reveal the holdout seed /
+   slice (drawn from a locked benchmark pool or a VRF beacon). Overfitting to
+   `Q_epoch` is impossible because the dataset root was locked before `Q`
+   existed. This bounds adaptivity but not outright collusion in scoring.
+2. **Multi-validator quorum with coordinate-wise trimmed mean** (implemented in
+   `dshap.aggregate.trimmed_aggregate`). `V` independent validators score every
+   contributor on their private holdout. Per contributor, the lowest and
+   highest `floor(alpha * V)` scores are discarded (`alpha = 0.2` by default),
+   the survivors are averaged, and the vector is re-apportioned to exactly
+   10,000 bps by Hamilton's largest-remainder method. A colluding minority of
+   up to `alpha` of validators cannot move a single contributor's allocation.
+3. **Locked benchmark pool.** Draw `Q_epoch` from a pre-committed, versioned
+   benchmark registry (weights + hash in the escrow's constructor args). This
+   removes per-epoch judge shopping entirely.
+
+What this does NOT solve: a *majority* coalition of validators can still steer
+payouts; nothing here proves the *training* itself was run (only that rows
+score well on holdout queries). Treat the holdout as a dispute window input:
+`DatasetRegistry`'s challenge path should remain the ultimate backstop.
+
+## 14. Sybil and paraphrase resistance (contribution-level)
+
+Exact KNN-Shapley is sybil-fragile: `c` clones of one high-value row would
+occupy `c` neighbour slots and dilute honest contributors. The engine supports
+an opt-in discount (`sybil_epsilon` in `knn_shapley` / `knn_shapley_utility`,
+`sybil_epsilon` keyword in `dshap.knn.knn_shapley`): within a query's sorted
+neighbour list, consecutive neighbours within `epsilon` (euclidean) of the
+cluster's nearest member form a Sybil cluster, and each member's contribution
+is scaled by `1 / cluster_size`. Duplicating a row therefore yields no extra
+payout; the clone splits one slice.
+
+This is a heuristic, not a proof of identity. It defeats exact duplicates and
+near-duplicates (paraphrase with small edit distance in embedding space) up to
+the chosen `epsilon`. It does not defeat adversaries who distribute copies
+across *different* semantic points (semantic laundering); pair it with
+pre-valuation deduplication (BLAKE3 exact, MinHash/cosine approximate) and
+first-seen timestamps in `DatasetRegistry` for that layer.
+
 ## Out of scope for v1
 
 Multi-tenant identity, per-user quotas, TLS termination, audit logging, running

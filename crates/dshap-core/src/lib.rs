@@ -16,10 +16,12 @@ pub mod ingest;
 pub mod knn;
 pub mod merkle;
 pub mod provenance;
+pub mod types;
 
 pub use error::{DshapCoreError, Result};
+pub use types::{Blake3ContentHash, OzKeccak256Root, PoseidonBn254Root, Rfc6962Sha256Root};
 pub use ingest::{DatasetChunk, stream_lines};
-pub use knn::{KNNShapleyResult, knn_ratio_vector, knn_shapley};
+pub use knn::{KNNShapleyResult, UtilityKernel, knn_ratio_vector, knn_shapley, knn_shapley_with_utility};
 pub use merkle::{MerkleAccumulator, MerkleProof, MerkleTree, merkle_root, verify_inclusion};
 pub use provenance::{
     CheckpointedRoot, ChunkCommit, DEFAULT_WINDOW_BYTES, EscrowPlan, IngestConfig,

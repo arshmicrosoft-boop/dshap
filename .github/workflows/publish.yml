@@ -1,0 +1,35 @@
+name: Publish to PyPI
+
+# Releases are cut from version tags. Requires a PyPI "pending publisher"
+# (trusted publishing / OIDC) for both projects:
+#   - dshap-engine  (this repository, pyproject.toml)
+#   - dshap-python  (crates/dshap-python)
+# See docs/RELEASING.md. No API tokens are stored in this repository.
+# Builds once more on the tag itself so published artifacts always match git.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  id-token: write   # OIDC for trusted publishing
+  contents: read
+
+jobs:
+  publish:
+    name: Publish sdist + wheels to PyPI
+    runs-on: ubuntu-latest
+    environment: pypi
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build pure-Python sdist (dshap-engine)
+        run: pipx run build --sdist
+      - name: Build PyO3 abi3 wheel (dshap-python)
+        uses: PyO3/maturin-action@v1
+        with:
+          args: --release --out dist --manifest-path crates/dshap-python/Cargo.toml
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

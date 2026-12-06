@@ -311,13 +311,16 @@ fn normalize_bps(entries: &[PayoutEntry], total_raw: u128, target_bps: u128) -> 
             .unwrap_or(0);
     }
 
-    // Distribute dust.
-    let mut dust_pos = 0;
-    while dust > 0 && dust_pos < n {
-        let idx = dust_pos % n;
-        result[idx].shapley_bps += 1;
+    // Distribute dust to the entries with the largest remainders
+    // (Hamilton's largest-remainder method), ties broken by index.
+    // `raw` is already sorted by remainder descending.
+    let dust_alloc = dust.min(n as u128);
+    for &(_, _, original_idx) in raw.iter().take(dust_alloc as usize) {
+        result[original_idx].shapley_bps += 1;
         dust -= 1;
-        dust_pos += 1;
+        if dust == 0 {
+            break;
+        }
     }
 
     result
@@ -373,7 +376,7 @@ pub fn normalize_to_basis_points(
         .collect();
 
     let sum: u128 = raw.iter().map(|(r, _, _)| r).sum();
-    let mut dust = target_bps.saturating_sub(sum);
+    let dust = target_bps.saturating_sub(sum);
 
     raw.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
 
@@ -382,12 +385,11 @@ pub fn normalize_to_basis_points(
         result[*idx] = *raw_bps;
     }
 
-    let mut dust_pos = 0;
-    let n = result.len();
-    while dust > 0 && dust_pos < n {
-        result[dust_pos % n] += 1;
-        dust -= 1;
-        dust_pos += 1;
+    // Distribute dust to the entries with the largest remainders
+    // (`raw` is sorted by remainder descending).
+    let dust_alloc = dust.min(raw.len() as u128);
+    for &(_, _, original_idx) in raw.iter().take(dust_alloc as usize) {
+        result[original_idx] += 1;
     }
 
     Ok(result)
