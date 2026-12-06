@@ -10,9 +10,26 @@
 
 use crate::error::{DshapCoreError, Result};
 use crate::provenance::stream::{keccak_merkle_proof, keccak_merkle_root};
+use crate::types::{OzKeccak256Root, Rfc6962Sha256Root};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
+
+/// Parse a 20-byte Ethereum address from hex, with or without `0x` prefix.
+///
+/// Every payout entry must carry a real contributor address — `"row-000000"`
+/// placeholders are rejected because they cannot be claimed on-chain.
+fn parse_eth_address(s: &str) -> Result<String> {
+    let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    if clean.len() != 40 {
+        return Err(DshapCoreError::InvalidInput(format!(
+            "address {s:?} must be 20 bytes (40 hex characters)"
+        )));
+    }
+    hex::decode(clean)
+        .map_err(|e| DshapCoreError::InvalidInput(format!("address {s:?} is not hex: {e}")))?;
+    Ok(format!("0x{clean}"))
+}
 
 /// One row's payout weight in basis points (0-10000).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,14 +47,18 @@ pub struct PayoutEntry {
 /// Complete escrow deployment plan.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EscrowPlan {
-    /// Merkle root hex of the payout tree (Solidity-compatible, keccak256).
-    pub merkle_root: String,
+    /// Merkle root of the payout tree (Solidity-compatible, keccak256).
+    /// Serialized as `oz-keccak256:0x<64 hex>`.
+    pub merkle_root: OzKeccak256Root,
     /// Dataset ID bytes32 hex.
     pub dataset_id: String,
     /// Total pool in token smallest units (e.g., wei).
     pub total_pool: u128,
     /// Total Shapley basis points (should equal 10000).
     pub total_shapley_bps: u128,
+    /// RFC 6962 SHA-256 root of the dataset rows, from the manifest.
+    /// Serialized as `rfc6962-sha256:0x<64 hex>`.
+    pub data_merkle_root: Rfc6962Sha256Root,
     /// Per-contributor entries with their leaf hashes and proofs.
     pub entries: Vec<PayoutEntryWithProof>,
     /// Constructor arguments for VerifiableDataEscrow (encoded).
@@ -69,10 +90,16 @@ pub struct MerkleProofStepWithSide {
 /// Constructor arguments for VerifiableDataEscrow.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConstructorArgs {
-    pub root: String,
+    /// Payout Merkle root (Solidity-compatible, keccak256).
+    /// Serialized as `oz-keccak256:0x<64 hex>`.
+    pub root: OzKeccak256Root,
+    /// Dataset identifier.
     pub dataset_id: String,
-    pub token: String, // ERC20 address
+    /// ERC20 reward token address.
+    pub token: String,
+    /// Total escrowed pool.
     pub total_pool: u128,
+    /// Sum of basis points (always 10 000).
     pub total_shapley_bps: u128,
 }
 
@@ -101,6 +128,9 @@ struct ValueRow {
     row_sha256: String,
     phi: f64,
     stderr: Option<f64>,
+    /// Contributor address, `0x`-prefixed. Required for on-chain claims.
+    #[serde(default)]
+    contributor: Option<String>,
 }
 
 /// Read a manifest JSON file.
@@ -168,19 +198,29 @@ pub fn build_escrow_plan(
         hex::encode(keccak256_of_string(dataset_id))
     };
 
+    // Validate the reward token address.
+    let token = parse_eth_address(token)?;
+
+    // Manifest's committed dataset root (RFC 6962 SHA-256).
+    let data_merkle_root =
+        Rfc6962Sha256Root::from_hex(&manifest.data.merkle_root)?;
+
     // Build payout entries from values rows, sorted by row_id for determinism.
+    // Every row must provide a real contributor address — no placeholders.
     let mut entries: Vec<PayoutEntry> = values
         .rows
         .iter()
-        .enumerate()
-        .map(|(i, row)| {
+        .map(|row| {
+            let contributor =
+                parse_eth_address(&row.contributor.clone().unwrap_or_default())?;
             // Phi -> basis points: proportional share of the positive phi.
-            // We use the manifest's precomputed payout_bps if available,
-            // otherwise compute from phi.
             let phi = row.phi;
             let bps = if phi > 0.0 {
-                // Proportional: phi / total_positive_phi * 10000
-                let total_positive: f64 = values.rows.iter().map(|r| r.phi.max(0.0)).sum();
+                let total_positive: f64 = values
+                    .rows
+                    .iter()
+                    .map(|r| r.phi.max(0.0))
+                    .sum();
                 if total_positive > 0.0 {
                     (phi / total_positive * 10_000.0).round() as u128
                 } else {
@@ -189,14 +229,14 @@ pub fn build_escrow_plan(
             } else {
                 0
             };
-            PayoutEntry {
-                contributor: format!("row-{i:06x}"), // deterministic placeholder
+            Ok(PayoutEntry {
+                contributor,
                 dataset_id: dataset_id_bytes32.clone(),
                 shapley_bps: bps,
                 row_sha256: row.row_sha256.clone(),
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
 
     // Sort by contributor for deterministic tree.
     entries.sort_by(|a, b| a.contributor.cmp(&b.contributor));
@@ -218,7 +258,7 @@ pub fn build_escrow_plan(
         );
     }
 
-    let root_hex = keccak_merkle_root(&leaves)?;
+    let merkle_root = keccak_merkle_root(&leaves)?;
 
     // Build proofs for each entry.
     let mut entries_with_proof: Vec<PayoutEntryWithProof> = Vec::with_capacity(normalized.len());
@@ -252,15 +292,16 @@ pub fn build_escrow_plan(
     }
 
     Ok(EscrowPlan {
-        merkle_root: root_hex.clone(),
+        merkle_root,
         dataset_id: dataset_id_bytes32.clone(),
         total_pool,
         total_shapley_bps: 10_000,
+        data_merkle_root,
         entries: entries_with_proof,
         constructor_args: ConstructorArgs {
-            root: root_hex,
+            root: merkle_root,
             dataset_id: dataset_id_bytes32,
-            token: token.to_string(),
+            token,
             total_pool,
             total_shapley_bps: 10_000,
         },
@@ -471,13 +512,18 @@ mod tests {
             r#"{{
             "schema": "dshap.values/1",
             "rows": [
-                {{"row_id": "row-000000", "row_sha256": "{}", "phi": 0.5, "stderr": 0.01}},
-                {{"row_id": "row-000001", "row_sha256": "{}", "phi": 1.5, "stderr": 0.01}},
-                {{"row_id": "row-000002", "row_sha256": "{}", "phi": 0.0, "stderr": 0.01}}
+                {{"row_id": "row-000000", "row_sha256": "{}", "phi": 0.5, "stderr": 0.01, "contributor": "0x{}"}},
+                {{"row_id": "row-000001", "row_sha256": "{}", "phi": 1.5, "stderr": 0.01, "contributor": "0x{}"}},
+                {{"row_id": "row-000002", "row_sha256": "{}", "phi": 0.0, "stderr": 0.01, "contributor": "0x{}"}}
             ],
             "metadata": {{}}
         }}"#,
-            row_hash_1, row_hash_2, row_hash_3
+            row_hash_1,
+            "11".repeat(20),
+            row_hash_2,
+            "22".repeat(20),
+            row_hash_3,
+            "33".repeat(20)
         );
         let values_path = tmp_path.join("values.json");
         std::fs::write(&values_path, values_json).unwrap();
@@ -506,7 +552,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(plan.total_shapley_bps, 10_000);
-        assert_eq!(plan.merkle_root.len(), 64);
+        assert_eq!(plan.merkle_root.to_hex().len(), 64);
         assert_eq!(plan.dataset_id.len(), 64);
         assert!(!plan.entries.is_empty());
         // Verify each entry's proof would verify (structural check).

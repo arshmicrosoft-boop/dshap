@@ -15,6 +15,7 @@ use crate::error::{DshapCoreError, Result};
 use crate::hash::{blake3, sha256};
 use crate::merkle::{leaf_hash_from_row, MerkleAccumulator, MerkleProofStep};
 use crate::provenance::checkpoint::{CheckpointedRoot, ProvenanceCheckpoint};
+use crate::types::OzKeccak256Root;
 use memmap2::MmapOptions;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -235,9 +236,9 @@ impl StreamIngestor {
 }
 
 /// Compute a keccak256 Merkle root (Solidity-compatible).
-pub fn keccak_merkle_root(leaves: &[String]) -> Result<String> {
+pub fn keccak_merkle_root(leaves: &[String]) -> Result<OzKeccak256Root> {
     if leaves.is_empty() {
-        return Ok(hex::encode(keccak256_empty()));
+        return Ok(OzKeccak256Root::from_bytes(keccak256_empty()));
     }
     let leaf_bytes: Vec<[u8; 32]> = leaves
         .iter()
@@ -254,7 +255,7 @@ pub fn keccak_merkle_root(leaves: &[String]) -> Result<String> {
             Ok(arr)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(hex::encode(keccak_merkle_root_from_bytes(&leaf_bytes)))
+    Ok(OzKeccak256Root::from_bytes(keccak_merkle_root_from_bytes(&leaf_bytes)))
 }
 
 /// Compute a keccak256 Merkle proof (Solidity-compatible).
@@ -455,11 +456,11 @@ mod tests {
             let arr: [u8; 32] = raw.try_into().unwrap();
             acc.push_leaf(leaf_hash_from_row(arr));
         }
-        assert_eq!(acc.root_hex(), expected_root);
+        assert_eq!(acc.root_hex(), expected_root.to_hex());
 
         let peaks = acc.peaks();
         let acc2 = MerkleAccumulator::from_peaks(&peaks).unwrap();
-        assert_eq!(acc2.root_hex(), expected_root);
+        assert_eq!(acc2.root_hex(), expected_root.to_hex());
         assert_eq!(acc2.len(), leaves.len() as u64);
     }
 

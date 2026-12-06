@@ -4,10 +4,13 @@ pragma solidity ^0.8.20;
 import "forge-std/Test.sol";
 import "./mocks/MockERC20.sol";
 import "../src/VerifiableDataEscrow.sol";
+import "../src/DatasetRegistry.sol";
+import "../src/IDatasetRegistry.sol";
 
 contract VerifiableDataEscrowTest is Test {
     MockERC20 public token;
     VerifiableDataEscrow public escrow;
+    DatasetRegistry public registry;
 
     address owner = address(0x1234);
     address contributorA = address(0x5678);
@@ -16,6 +19,7 @@ contract VerifiableDataEscrowTest is Test {
     bytes32 datasetId = keccak256("dataset-1");
     uint256 totalPool = 1_000_000 * 10**18;
     uint256 totalShapleyBps = 10_000;
+    uint256 claimDeadline = block.timestamp + 365 days;
 
     // Leaves for two contributors:
     // A: 6000 bps, B: 4000 bps
@@ -36,12 +40,19 @@ contract VerifiableDataEscrowTest is Test {
         proofA = getProof([leafA, leafB], leafA);
         proofB = getProof([leafA, leafB], leafB);
 
+        // Deploy a registry for the escrow to gate claims against,
+        // and register the dataset with the committed root.
+        registry = new DatasetRegistry();
+        registry.registerDataset(datasetId, root, owner);
+
         escrow = new VerifiableDataEscrow(
             root,
             datasetId,
+            IDatasetRegistry(address(registry)),
             address(token),
             totalPool,
-            totalShapleyBps
+            totalShapleyBps,
+            claimDeadline
         );
 
         // Deposit the full pool as the owner (approve and deposit in one prank).

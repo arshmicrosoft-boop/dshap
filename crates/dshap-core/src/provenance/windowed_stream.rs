@@ -9,6 +9,7 @@
 
 use crate::error::DshapCoreError;
 use crate::hash::blake3;
+use crate::types::Rfc6962Sha256Root;
 use memmap2::MmapOptions;
 use rayon::prelude::*;
 use std::fs::File;
@@ -190,11 +191,11 @@ where
 /// hashes. Peak heap is independent of file size, so a 10 GB JSONL file uses
 /// the same working set as a 10 MB one.
 ///
-/// Returns `(root_hex, record_count)`.
+/// Returns `(root, record_count)` where `root` is an RFC 6962 SHA-256 root.
 pub fn stream_merkle_root(
     path: &Path,
     window_size: Option<usize>,
-) -> crate::error::Result<(String, usize)> {
+) -> crate::error::Result<(Rfc6962Sha256Root, usize)> {
     use crate::merkle::{MerkleAccumulator, leaf_hash_from_row};
 
     let mut acc = MerkleAccumulator::new();
@@ -210,7 +211,7 @@ pub fn stream_merkle_root(
         }
         Ok(())
     })?;
-    Ok((acc.root_hex(), total))
+    Ok((Rfc6962Sha256Root::from_bytes(acc.root()), total))
 }
 
 #[cfg(test)]

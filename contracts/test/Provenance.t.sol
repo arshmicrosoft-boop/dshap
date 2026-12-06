@@ -5,6 +5,7 @@ import "forge-std/Test.sol";
 import "./mocks/MockERC20.sol";
 import "../src/DatasetRegistry.sol";
 import "../src/VerifiableDataEscrow.sol";
+import "../src/IDatasetRegistry.sol";
 
 contract ProvenanceTest is Test {
     MockERC20 public token;
@@ -49,9 +50,11 @@ contract ProvenanceTest is Test {
         escrow = new VerifiableDataEscrow(
             root,
             datasetId,
+            IDatasetRegistry(address(registry)),
             address(token),
             totalPool,
-            totalShapleyBps
+            totalShapleyBps,
+            block.timestamp + 365 days
         );
 
         // Deposit the full pool as the owner (approve and deposit in one prank).

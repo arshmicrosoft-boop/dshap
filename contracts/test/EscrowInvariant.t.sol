@@ -5,6 +5,8 @@ import "forge-std/Test.sol";
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import "../src/VerifiableDataEscrow.sol";
+import "../src/DatasetRegistry.sol";
+import "../src/IDatasetRegistry.sol";
 
 /**
  * @title EscrowInvariantTest
@@ -21,6 +23,7 @@ import "../src/VerifiableDataEscrow.sol";
 contract EscrowInvariantTest is Test {
     VerifiableDataEscrow public escrow;
     IERC20 public token;
+    DatasetRegistry public registry;
     uint256 public constant TOTAL_POOL = 10_000 ether;
 
     address owner = address(0x1234);
@@ -40,6 +43,10 @@ contract EscrowInvariantTest is Test {
         MintableERC20 t = new MintableERC20();
         token = IERC20(address(t));
 
+        // Deploy a registry for the escrow to gate claims against.
+        registry = new DatasetRegistry();
+        registry.registerDataset(datasetId, bytes32(0), owner);
+
         // Build a 2-leaf Merkle tree (OpenZeppelin sorts each pair).
         leafA = keccak256(abi.encode(contributorA, datasetId, 6000));
         leafB = keccak256(abi.encode(contributorB, datasetId, 4000));
@@ -48,13 +55,19 @@ contract EscrowInvariantTest is Test {
         proofA = getProof([leafA, leafB], leafA);
         proofB = getProof([leafA, leafB], leafB);
 
+        // Update the registry root (simulating Rust engine commitment).
+        vm.prank(owner);
+        registry.updateRoot(datasetId, root, 365 days);
+
         // Deploy the escrow before approving it.
         escrow = new VerifiableDataEscrow(
             root,
             datasetId,
+            IDatasetRegistry(address(registry)),
             address(token),
             TOTAL_POOL,
-            totalShapleyBps
+            totalShapleyBps,
+            block.timestamp + 365 days
         );
 
         // Fund this test contract, approve, then deposit the full pool.

@@ -133,22 +133,31 @@ def deploy_escrow(
     dataset_id_hex: str,
     token_address: str,
     total_pool_wei: int,
+    registry_address: str,
+    claim_deadline: int,
 ) -> str:
     """Deploy VerifiableDataEscrow and return its address."""
     artifact = load_contract_artifact(artifacts_dir, "VerifiableDataEscrow")
     contract = w3.eth.contract(abi=artifact["abi"], bytecode=artifact["bytecode"]["object"])
 
-    root_bytes = bytes.fromhex(merkle_root_hex.removeprefix("0x"))
+    # Strip URN prefix if present (e.g. "oz-keccak256:0x..." -> "0x...").
+    root_clean = merkle_root_hex
+    if ":" in root_clean:
+        root_clean = root_clean.split(":", 1)[1]
+    root_bytes = bytes.fromhex(root_clean.removeprefix("0x"))
     dataset_id_bytes = bytes.fromhex(dataset_id_hex.removeprefix("0x"))
     token_checksum = Web3.to_checksum_address(token_address)
+    registry_checksum = Web3.to_checksum_address(registry_address)
 
     nonce = w3.eth.get_transaction_count(account.address)
     constructor_tx = contract.constructor(
         root_bytes,
         dataset_id_bytes,
+        registry_checksum,
         token_checksum,
         total_pool_wei,
         10_000,  # totalShapleyBps (guaranteed by Largest Remainder Method)
+        claim_deadline,
     ).build_transaction({
         "from": account.address,
         "nonce": nonce,
@@ -286,6 +295,7 @@ def main() -> None:
 
     # Step 4: Deploy VerifiableDataEscrow
     print("\n[4] Deploying VerifiableDataEscrow...")
+    claim_deadline = int(w3.eth.get_block("latest").timestamp) + 365 * 24 * 60 * 60
     escrow_address = deploy_escrow(
         w3,
         account,
@@ -294,6 +304,8 @@ def main() -> None:
         env["DATASET_ID"],
         env["TOKEN_ADDRESS"],
         int(env["TOTAL_POOL_WEI"]),
+        registry_address,
+        claim_deadline,
     )
 
     # Step 5: Fund the escrow
@@ -310,9 +322,9 @@ def main() -> None:
 
     # Step 6: Verify a contributor proof on-chain
     print("\n[6] Verifying contributor proof on-chain...")
-    escrow = w3.eth.contract(
-        address=Web3.to_checksum_address(escrow_address),
-        abi=load_contract_artifact(artifacts_dir, "VerifiableDataEscrow")["abi"],
+    registry = w3.eth.contract(
+        address=Web3.to_checksum_address(registry_address),
+        abi=registry_artifact["abi"],
     )
 
     if plan["entries"]:
@@ -321,21 +333,28 @@ def main() -> None:
             bytes.fromhex(step["hash"].removeprefix("0x"))
             for step in entry["proof"]
         ]
-        leaf_bytes = bytes.fromhex(entry["leaf_hash"].removeprefix("0x"))
-        root_bytes = bytes.fromhex(merkle_root.removeprefix("0x"))
+        # Strip URN prefix from leaf hash if present.
+        leaf_hex = entry["leaf_hash"]
+        if ":" in leaf_hex:
+            leaf_hex = leaf_hex.split(":", 1)[1]
+        leaf_bytes = bytes.fromhex(leaf_hex.removeprefix("0x"))
+        # Strip URN prefix from root if present.
+        root_hex = merkle_root
+        if ":" in root_hex:
+            root_hex = root_hex.split(":", 1)[1]
+        root_bytes = bytes.fromhex(root_hex.removeprefix("0x"))
 
-        valid = escrow.functions.verifyProof(
-            proof_bytes,
-            Web3.to_checksum_address(env["TOKEN_ADDRESS"]),  # placeholder contributor
-            env["DATASET_ID"],  # this is datasetId param
-            int(entry["shapley_bps"]),
+        valid = registry.functions.verifyProof(
+            bytes32=bytes.fromhex(env["DATASET_ID"].removeprefix("0x")),
+            proof=proof_bytes,
+            leaf=leaf_bytes,
         ).call()
-        # Note: verifyProof in VerifiableDataEscrow takes (proof, contributor, datasetId, shapleyBps)
-        # but the actual MerkleProof.verify takes (proof, root, leaf).
-        # We'll do a direct Merkle proof check against the root.
+        # Note: verifyProof on DatasetRegistry takes (datasetId, proof, leaf)
+        # and checks against the dataset's committed root.
         print(f"   Entry: {entry['contributor'][:20]}... bps={entry['shapley_bps']}")
         print(f"   Leaf hash: {entry['leaf_hash'][:16]}...")
         print(f"   Root: {merkle_root[:16]}...")
+        print(f"   Proof valid: {valid}")
 
     print("\n" + "=" * 60)
     print("Settlement complete!")

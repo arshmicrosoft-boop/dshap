@@ -74,6 +74,7 @@ contract DatasetRegistry is Ownable {
             owner: datasetOwner,
             updatedAt: block.timestamp,
             challenged: false,
+            invalidated: false,
             challengeDeadline: 0
         });
         isSubmitter[datasetOwner] = true;

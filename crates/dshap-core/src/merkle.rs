@@ -6,9 +6,13 @@
 //! - Tree splits at the largest power of two strictly below the leaf count.
 //! - Empty tree root = `SHA256("")`; a single leaf is itself.
 //! - Leaves are sorted by `row_id` before the root is computed.
+//!
+//! All roots are [`Rfc6962Sha256Root`] newtypes so the off-chain manifest
+//! root can never be confused with an on-chain `OzKeccak256Root`.
 
 use crate::error::{DshapCoreError, Result};
 use crate::hash::sha256;
+use crate::types::Rfc6962Sha256Root;
 
 const LEAF_PREFIX: u8 = 0x00;
 const NODE_PREFIX: u8 = 0x01;
@@ -35,16 +39,19 @@ pub struct MerkleProof {
 
 /// Compute the RFC 6962 Merkle root over a list of row SHA-256 hex digests.
 ///
+/// Returns a [`Rfc6962Sha256Root`] so the off-chain manifest root cannot be
+/// confused with an on-chain `OzKeccak256Root`.
+///
 /// Rows must already be sorted by `row_id`; this function does not re-sort.
-pub fn merkle_root(row_sha256: &[String]) -> Result<String> {
+pub fn merkle_root(row_sha256: &[String]) -> Result<Rfc6962Sha256Root> {
     if row_sha256.is_empty() {
-        return Ok(hex::encode(sha256(b"")));
+        return Ok(Rfc6962Sha256Root::from_bytes(sha256(b"")));
     }
     let leaves: Vec<[u8; 32]> = row_sha256
         .iter()
         .map(|h| leaf_hash(h))
         .collect::<Result<Vec<_>>>()?;
-    Ok(hex::encode(root_from_hashes(&leaves)))
+    Ok(Rfc6962Sha256Root::from_bytes(root_from_hashes(&leaves)))
 }
 
 /// Apply the RFC 6962 leaf prefix to a raw row hash: `SHA256(0x00 || row_hash)`.
@@ -114,12 +121,12 @@ pub fn merkle_proof(row_sha256: &[String], index: usize) -> Result<MerkleProof> 
         .map(|h| leaf_hash(h))
         .collect::<Result<Vec<_>>>()?;
     let row_sha256_hex = row_sha256[index].clone();
-    let root = hex::encode(root_from_hashes(&leaves));
+    let root = Rfc6962Sha256Root::from_bytes(root_from_hashes(&leaves));
     let steps = proof_steps(&leaves, index)?;
     Ok(MerkleProof {
         row_sha256: row_sha256_hex,
         steps,
-        root,
+        root: root.to_hex(),
     })
 }
 
@@ -150,7 +157,11 @@ fn proof_steps(leaves: &[[u8; 32]], index: usize) -> Result<Vec<MerkleProofStep>
 }
 
 /// Verify an inclusion proof against a root.
-pub fn verify_inclusion(row_sha256: &str, proof: &MerkleProof, root: &str) -> Result<bool> {
+pub fn verify_inclusion(
+    row_sha256: &str,
+    proof: &MerkleProof,
+    root: &Rfc6962Sha256Root,
+) -> Result<bool> {
     let current = leaf_hash(row_sha256)?;
     let mut state = current;
     for step in &proof.steps {
@@ -172,8 +183,7 @@ pub fn verify_inclusion(row_sha256: &str, proof: &MerkleProof, root: &str) -> Re
             }
         };
     }
-    let computed = hex::encode(state);
-    Ok(computed == root)
+    Ok(Rfc6962Sha256Root::from_bytes(state) == *root)
 }
 
 /// Incremental RFC 6962 Merkle root accumulator.
@@ -309,8 +319,8 @@ pub struct MerkleTree {
     pub row_ids: Vec<String>,
     /// Row SHA-256 hex digests, parallel to `row_ids` and sorted by row_id.
     pub row_sha256: Vec<String>,
-    /// The Merkle root hex digest.
-    pub root: String,
+    /// The Merkle root as an RFC 6962 SHA-256 root.
+    pub root: Rfc6962Sha256Root,
 }
 
 impl MerkleTree {
@@ -359,7 +369,7 @@ mod tests {
     #[test]
     fn empty_tree_root_is_sha256_of_empty() {
         let root = merkle_root(&[]).unwrap();
-        assert_eq!(root, hex::encode(sha256(b"")));
+        assert_eq!(root.to_hex(), hex::encode(sha256(b"")));
     }
 
     #[test]
@@ -367,7 +377,7 @@ mod tests {
         let leaves = vec!["ab".repeat(32)];
         let root = merkle_root(&leaves).unwrap();
         let expected = hex::encode(leaf_hash(&leaves[0]).unwrap());
-        assert_eq!(root, expected);
+        assert_eq!(root.to_hex(), expected);
     }
 
     #[test]
@@ -389,7 +399,8 @@ mod tests {
         let res = verify_inclusion(&"ff".repeat(64), &proof, &root);
         assert!(res.is_err());
         // Wrong root should return false, not error
-        assert!(!verify_inclusion(&leaves[3], &proof, &"ff".repeat(64)).unwrap());
+        let wrong = Rfc6962Sha256Root::from_hex(&"ff".repeat(32)).unwrap();
+        assert!(!verify_inclusion(&leaves[3], &proof, &wrong).unwrap());
     }
 
     #[test]
@@ -401,7 +412,7 @@ mod tests {
         ];
         let tree = MerkleTree::build(pairs).unwrap();
         assert_eq!(tree.row_ids, vec!["row-000000", "row-000001", "row-000002"]);
-        assert!(!tree.root.is_empty());
+        assert_ne!(tree.root.to_hex(), "00".repeat(32));
     }
 
     #[test]
@@ -417,7 +428,7 @@ mod tests {
                 acc.push_row_hash(raw.try_into().unwrap());
             }
             assert_eq!(acc.len(), n as u64, "leaf count drifted at n={n}");
-            assert_eq!(acc.root_hex(), batch, "root mismatch at n={n}");
+            assert_eq!(acc.root_hex(), batch.to_hex(), "root mismatch at n={n}");
         }
     }
 
@@ -430,7 +441,7 @@ mod tests {
             let raw: [u8; 32] = hex::decode(row_hash).unwrap().try_into().unwrap();
             acc.push_leaf(leaf_hash(&hex::encode(raw)).unwrap());
         }
-        assert_eq!(acc.root_hex(), merkle_root(&leaves).unwrap());
+        assert_eq!(acc.root_hex(), merkle_root(&leaves).unwrap().to_hex());
     }
 
     #[test]
