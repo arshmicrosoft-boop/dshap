@@ -114,20 +114,65 @@ def bench_knn_shapley(
     np_time = median_seconds(numpy_knn)
 
     # 2. Rust exact KNN-Shapley via PyO3 bindings (discrete kernel)
+    # Zero-copy: pass NumPy arrays directly (no .tolist() Python-list conversion)
     def rust_knn() -> None:
         dshap.knn_shapley_py(
-            x_train.ravel().tolist(),  # train
-            y_train.tolist(),          # train_labels
-            n_train,                   # n
-            dim,                       # dim
-            x_val.ravel().tolist(),    # queries
-            y_val.tolist(),            # query_labels
-            n_val,                     # m
-            dim,                       # query_dim
-            k,                         # k
+            x_train.ravel(),    # NumPy array, zero-copy into Rust &[f64]
+            y_train,            # NumPy array
+            n_train,
+            dim,
+            x_val.ravel(),      # NumPy array
+            y_val,              # NumPy array
+            n_val,
+            dim,
+            k,
         )
 
     rs_time = median_seconds(rust_knn)
+
+    return np_time, rs_time
+
+
+def bench_knn_shapley_large(
+    n_train: int = 25_000, n_val: int = 500, dim: int = 64, k: int = 10
+) -> tuple[float, float]:
+    """Benchmark at large N where O(N log N) sort dominates O(N*d) distance."""
+    rng = np.random.default_rng(42)
+    x_train = rng.standard_normal((n_train, dim)).astype(np.float64)
+    y_train = rng.integers(0, 5, size=n_train).astype(np.int64)
+    x_val = rng.standard_normal((n_val, dim)).astype(np.float64)
+    y_val = rng.integers(0, 5, size=n_val).astype(np.int64)
+
+    from dshap.knn.exact import knn_shapley as numpy_knn_shapley
+
+    # Vectorized NumPy baseline
+    def numpy_knn_large() -> None:
+        numpy_knn_shapley(
+            train=x_train,
+            train_labels=y_train,
+            queries=x_val,
+            query_labels=y_val,
+            k=k,
+            precision="float64",
+        )
+
+    np_time = median_seconds(numpy_knn_large)
+
+    # Rust exact KNN-Shapley via PyO3 bindings
+    def rust_knn_large() -> None:
+        dshap.knn_shapley_py(
+            x_train.ravel(),
+            y_train,
+            n_train,
+            dim,
+            x_val.ravel(),
+            y_val,
+            n_val,
+            dim,
+            k,
+        )
+
+    rs_time = median_seconds(rust_knn_large)
 
     return np_time, rs_time
 
@@ -136,6 +181,9 @@ def main() -> None:
     size_mb, py_ing, rs_ing = bench_ingestion()
     np_knn, rs_knn = bench_knn_shapley()
     n_train, n_val, dim, k = 4_000, 400, 64, 10
+
+    np_knn_large, rs_knn_large = bench_knn_shapley_large()
+    n_train_large, n_val_large = 25_000, 500
 
     print("\n### Live Benchmark Results (copy to README.md)\n")
     print("| Workload | Vectorized NumPy | `dshap-core` (Rust) | Speedup |")
@@ -148,6 +196,10 @@ def main() -> None:
     print(
         f"| **Exact KNN-Shapley ({n_train:,} x {n_val:,} x {dim}d)** | "
         f"{np_knn:.2f}s | **{rs_knn:.3f}s** | **{np_knn / rs_knn:.1f}x** |"
+    )
+    print(
+        f"| **Exact KNN-Shapley ({n_train_large:,} x {n_val_large:,} x {dim}d)** | "
+        f"{np_knn_large:.2f}s | **{rs_knn_large:.3f}s** | **{np_knn_large / rs_knn_large:.1f}x** |"
     )
     print()
 
