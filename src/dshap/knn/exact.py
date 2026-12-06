@@ -111,11 +111,13 @@ def _sybil_col_coalesce(
     distance of the cluster anchor) into representative clusters, computes each
     cluster's mean utility ``ū(C_r) = (1/|C_r|) Σ u(z, z_val)``, runs the exact
     1-D backward recurrence over the ``n_clusters`` unique clusters, and
-    scatters ``φ(C_r) / |C_r|`` back to every member row via ``phi_sum``.
+    awards 100% of ``φ(C_r)`` to the first-seen member (lowest original row
+    index) and 0.0 to every clone.
 
     This preserves the Efficiency Axiom exactly
     (``Σ φ_i ≡ ν(D_dedup) − ν(∅)``) and prevents K-neighborhood griefing: 100
-    Sybil clones occupy only **one** slot in the top-``K``.
+    Sybil clones occupy only **one** slot in the top-``K`` and receive zero
+    payout, so copycats cannot farm the reward.
 
     Returns the coalesced full-coalition value ``ν(D_dedup)`` for this column,
     to be added to ``full_total``.
@@ -167,10 +169,15 @@ def _sybil_col_coalesce(
         cluster_stack[:-1] = values + base
     cluster_stack[-1] = base
 
-    # 4. Scatter φ(C_r) / |C_r| back to every member row.
+    # 4. Scatter φ(C_r) to the first-seen member only; clones get 0.0.
+    # First-seen = member with the lowest original row index (i.e. earliest
+    # submission, since the caller orders rows by commitment timestamp).
     for c in range(n_clusters):
         member_rows = col_order[cluster_member_positions[c]]
-        phi_sum[member_rows] += cluster_stack[c] / cluster_sizes[c]
+        first_seen_local = int(np.argmin(member_rows))
+        first_seen_row = int(member_rows[first_seen_local])
+        phi_sum[first_seen_row] += cluster_stack[c]
+        # Other members receive nothing — cloning yields zero net payout gain.
 
     return nu_full_col
 
@@ -314,9 +321,11 @@ def knn_shapley(
             callable ``fn(y_train, y_query) -> ndarray`` aligned with
             ``train_labels``.
         sybil_epsilon: If set, neighbours within this euclidean distance of a
-            cluster's nearest member form a Sybil cluster whose members'
-            contributions are divided by the cluster size. Ignored in the
-            additive (``N < K``) branch.
+            cluster's nearest member form a Sybil cluster. The first-seen
+            member (lowest original row index, i.e. earliest commitment
+            timestamp) receives 100% of the cluster's Shapley value; every
+            later copy receives 0.0 and is excluded from the K-neighborhood.
+            Ignored in the additive (``N < K``) branch.
 
     Returns:
         The averaged Shapley value per training row, plus run diagnostics.
@@ -427,7 +436,9 @@ def knn_shapley(
             # φ(C_r)/|C_r|, preserving Efficiency exactly.
             for qi_local in range(stop - start):
                 col_order = order32[:, qi_local]
-                col_dist = distance[:, qi_local]
+                # Sorted distances must align with col_order (distance[:, qi]
+                # is in original row order, not sorted order).
+                col_dist = distance[col_order, qi_local]
                 col_utils = indicators[:, qi_local]
                 full_total += _sybil_col_coalesce(
                     x,

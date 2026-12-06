@@ -78,17 +78,21 @@ def test_unknown_kernel_raises():
 
 def test_sybil_cluster_discount():
     # Three near-identical rows at distance ~0 from the query; without the
-    # discount they each grab a full share, with it they split one share.
+    # discount they each grab a full share. With first-seen winner-take-all,
+    # the earliest row (index 0) keeps 100% of the cluster value and later
+    # copies (indices 1, 2) receive 0.0. Cloning yields zero net payout gain.
     x = np.array([[0.0], [1e-9], [-1e-9], [100.0]])
     y = np.array([1, 1, 1, 1])
     q = np.array([[0.0]])
     qy = np.array([1])
     base = knn_shapley(x, y, q, qy, k=3)
     disc = knn_shapley(x, y, q, qy, k=3, sybil_epsilon=1e-6)
-    for i in range(3):
-        assert disc.phi[i] < base.phi[i]
-    assert abs(disc.phi[0] - disc.phi[1]) < 1e-12
-    assert abs(disc.phi[1] - disc.phi[2]) < 1e-12
+    # First-seen row keeps the full cluster value; clones get zero.
+    assert disc.phi[0] >= base.phi[0], "first-seen row must not lose value"
+    assert disc.phi[1] == 0.0, "clone 1 must receive 0.0"
+    assert disc.phi[2] == 0.0, "clone 2 must receive 0.0"
+    # Efficiency holds exactly.
+    assert abs(disc.phi.sum() - disc.nu_full) < 1e-12
 
 
 def test_sybil_epsilon_validation():
