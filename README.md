@@ -114,20 +114,20 @@ dshap/
 
 Utility (Jia et al. 2019, eq. 5), with $K$ fixed:
 
-$$
-\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,|S|)} \mathbf{1}\!\left[\, y_{\alpha_k(S)} = y_{\text{test}} \,\right]
-$$
+```math
+\nu(S) = \frac{1}{K} \sum_{k=1}^{\min(K,|S|)} \mathbf{1}\!\left[\, y_{\alpha_k(S)} = y_{\mathrm{test}} \,\right]
+```
 
 Because the denominator is $K$ unconditionally, marginal contributions telescope into a backward recurrence over the sorted neighbour list:
 
-$$
+```math
 \begin{aligned}
-s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N}=y_{\text{test}}]}{N} \\
-s_{\alpha_i} &= s_{\alpha_{i+1}} + \bigl(\mathbf{1}[y_{\alpha_i}=y_{\text{test}}] - \mathbf{1}[y_{\alpha_{i+1}}=y_{\text{test}}]\bigr)\,\frac{\min(K,i)}{K\,i}
+s_{\alpha_N} &= \frac{\mathbf{1}[y_{\alpha_N}=y_{\mathrm{test}}]}{N} \\
+s_{\alpha_i} &= s_{\alpha_{i+1}} + \bigl(\mathbf{1}[y_{\alpha_i}=y_{\mathrm{test}}] - \mathbf{1}[y_{\alpha_{i+1}}=y_{\mathrm{test}}]\bigr)\,\frac{\min(K,i)}{K\,i}
 \end{aligned}
-$$
+```
 
-Efficiency holds: $\sum_i \phi_i = \nu(\text{full}) - \nu(\emptyset)$. The $N < K$ branch uses the additive closed form $\phi_i = \mathbf{1}[y_i=y_{\text{test}}]/K$. No binomial coefficients, so no overflow at $N = 10^6$. Cost: one sort $O(N \log N)$ plus one cumulative sum per query → $O(M \cdot N \log N)$.
+Efficiency holds: $\sum_i \phi_i = \nu(\text{full}) - \nu(\emptyset)$. The $N \lt K$ branch uses the additive closed form $\phi_i = \mathbf{1}[y_i=y_{\mathrm{test}}]/K$. No binomial coefficients, so no overflow at $N = 10^6$. Cost: one sort $O(N \log N)$ plus one cumulative sum per query $\to O(M \cdot N \log N)$.
 
 </details>
 
@@ -136,8 +136,8 @@ Efficiency holds: $\sum_i \phi_i = \nu(\text{full}) - \nu(\emptyset)$. The $N < 
 
 $$
 \begin{aligned}
-\operatorname{leaf}(\text{row}) &= \mathrm{SHA256}\!\left(0x00 \,\|\, \text{row\_sha256}\right) \\
-\operatorname{node}(l, r) &= \mathrm{SHA256}\!\left(0x01 \,\|\, l \,\|\, r\right)
+\mathrm{leaf}(\text{row}) &= \mathrm{SHA256}\!\left(0x00 \,\|\, \text{row\_sha256}\right) \\
+\mathrm{node}(l, r) &= \mathrm{SHA256}\!\left(0x01 \,\|\, l \,\|\, r\right)
 \end{aligned}
 $$
 
