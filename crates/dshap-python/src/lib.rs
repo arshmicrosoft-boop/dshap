@@ -6,9 +6,10 @@
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyList, PyTuple};
+use pyo3::types::{PyAny, PyList, PyTuple};
 
 use dshap_core::{DshapCoreError, MerkleTree, Rfc6962Sha256Root, UtilityKernel, hash, ingest, knn, merkle, provenance};
+use numpy::{PyReadonlyArray1, PyReadonlyArray2};
 
 /// Helper: convert any DshapCoreError into a PyValueError.
 fn core_err_to_py(err: DshapCoreError) -> PyErr {
@@ -268,16 +269,21 @@ fn build_py_result(result: knn::KNNShapleyResult) -> PyKNNShapleyResult {
 ///
 /// `sybil_epsilon` (optional) discounts the payout of near-duplicate
 /// neighbours within euclidean distance `eps` (Sybil-cluster resistance).
+///
+/// Uses zero-copy PEP 3118 buffer protocol when NumPy arrays are passed
+/// (zero bytes copied, zero PyFloat objects boxed), and releases the GIL
+/// during the heavy Rust computation.
 #[allow(clippy::too_many_arguments)]
 #[pyfunction]
 #[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, sybil_epsilon=None))]
 fn knn_shapley_py(
-    train: Vec<f64>,
-    train_labels: Vec<i64>,
+    py: Python,
+    train: &Bound<'_, PyAny>,
+    train_labels: &Bound<'_, PyAny>,
     n: usize,
     dim: usize,
-    queries: Vec<f64>,
-    query_labels: Vec<i64>,
+    queries: &Bound<'_, PyAny>,
+    query_labels: &Bound<'_, PyAny>,
     m: usize,
     query_dim: usize,
     k: usize,
@@ -286,24 +292,75 @@ fn knn_shapley_py(
     seed: u64,
     sybil_epsilon: Option<f64>,
 ) -> PyResult<PyKNNShapleyResult> {
-    let train_f: Vec<f64> = train_labels.iter().map(|&v| v as f64).collect();
-    let query_f: Vec<f64> = query_labels.iter().map(|&v| v as f64).collect();
-    let result = knn::knn_shapley_with_utility(
-        &train,
-        &train_f,
-        n,
-        dim,
-        &queries,
-        &query_f,
-        m,
-        query_dim,
-        k,
-        query_batch_size,
-        max_queries,
-        seed,
-        UtilityKernel::DiscreteMatch,
-        sybil_epsilon,
-    )
+    // Zero-copy: extract &[f64] slices from NumPy arrays before releasing GIL.
+    // Slices are &[f64], which is Send + Sync, so they can cross allow_threads.
+    let train_arr = train.extract::<PyReadonlyArray2<'_, f64>>()?;
+    let train_slice: &[f64] = train_arr
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("train not C-contiguous: {e}")))?;
+    let queries_arr = queries.extract::<PyReadonlyArray2<'_, f64>>()?;
+    let queries_slice: &[f64] = queries_arr
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("queries not C-contiguous: {e}")))?;
+
+    // Labels are small (O(N)), conversion to f64 Vec is negligible vs O(N*D) data.
+    let train_labels_arr = train_labels.extract::<PyReadonlyArray1<'_, i64>>()?;
+    let train_labels_slice: &[i64] = train_labels_arr.as_slice()?;
+    let query_labels_arr = query_labels.extract::<PyReadonlyArray1<'_, i64>>()?;
+    let query_labels_slice: &[i64] = query_labels_arr.as_slice()?;
+
+    // Validate dimensions
+    if train_slice.len() != n * dim {
+        return Err(PyValueError::new_err(format!(
+            "train has {} elements but expected {} ({}x{})",
+            train_slice.len(),
+            n * dim,
+            n,
+            dim
+        )));
+    }
+    if queries_slice.len() != m * query_dim {
+        return Err(PyValueError::new_err(format!(
+            "queries has {} elements but expected {} ({}x{})",
+            queries_slice.len(),
+            m * query_dim,
+            m,
+            query_dim
+        )));
+    }
+    if train_labels_slice.len() != n {
+        return Err(PyValueError::new_err(format!(
+            "train_labels has {} elements but expected {}",
+            train_labels_slice.len(),
+            n
+        )));
+    }
+    if query_labels_slice.len() != m {
+        return Err(PyValueError::new_err(format!(
+            "query_labels has {} elements but expected {}",
+            query_labels_slice.len(),
+            m
+        )));
+    }
+
+    let result = py.allow_threads(|| {
+        knn::knn_shapley_with_utility(
+            train_slice,
+            &train_labels_slice.iter().map(|&v| v as f64).collect::<Vec<f64>>(),
+            n,
+            dim,
+            queries_slice,
+            &query_labels_slice.iter().map(|&v| v as f64).collect::<Vec<f64>>(),
+            m,
+            query_dim,
+            k,
+            query_batch_size,
+            max_queries,
+            seed,
+            UtilityKernel::DiscreteMatch,
+            sybil_epsilon,
+        )
+    })
     .map_err(core_err_to_py)?;
     Ok(build_py_result(result))
 }
@@ -320,16 +377,21 @@ fn knn_shapley_py(
 ///
 /// `sybil_epsilon` (optional) discounts near-duplicate neighbours within
 /// euclidean distance `eps`.
+///
+/// Uses zero-copy PEP 3118 buffer protocol when NumPy arrays are passed
+/// (zero bytes copied, zero PyFloat objects boxed), and releases the GIL
+/// during the heavy Rust computation.
 #[pyfunction]
 #[pyo3(signature = (train, train_targets, n, dim, queries, query_targets, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, kernel=None, sybil_epsilon=None))]
 #[allow(clippy::too_many_arguments)]
 fn knn_shapley_utility_py(
-    train: Vec<f64>,
-    train_targets: Vec<f64>,
+    py: Python,
+    train: &Bound<'_, PyAny>,
+    train_targets: &Bound<'_, PyAny>,
     n: usize,
     dim: usize,
-    queries: Vec<f64>,
-    query_targets: Vec<f64>,
+    queries: &Bound<'_, PyAny>,
+    query_targets: &Bound<'_, PyAny>,
     m: usize,
     query_dim: usize,
     k: usize,
@@ -343,22 +405,37 @@ fn knn_shapley_utility_py(
         None => UtilityKernel::DiscreteMatch,
         Some(spec) => UtilityKernel::from_spec(spec).map_err(core_err_to_py)?,
     };
-    let result = knn::knn_shapley_with_utility(
-        &train,
-        &train_targets,
-        n,
-        dim,
-        &queries,
-        &query_targets,
-        m,
-        query_dim,
-        k,
-        query_batch_size,
-        max_queries,
-        seed,
-        kernel,
-        sybil_epsilon,
-    )
+    let train_arr = train.extract::<PyReadonlyArray2<'_, f64>>()?;
+    let train_slice: &[f64] = train_arr
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("train not C-contiguous: {e}")))?;
+    let queries_arr = queries.extract::<PyReadonlyArray2<'_, f64>>()?;
+    let queries_slice: &[f64] = queries_arr
+        .as_slice()
+        .map_err(|e| PyValueError::new_err(format!("queries not C-contiguous: {e}")))?;
+    let train_targets_arr = train_targets.extract::<PyReadonlyArray1<'_, f64>>()?;
+    let train_targets_slice: &[f64] = train_targets_arr.as_slice()?;
+    let query_targets_arr = query_targets.extract::<PyReadonlyArray1<'_, f64>>()?;
+    let query_targets_slice: &[f64] = query_targets_arr.as_slice()?;
+
+    let result = py.allow_threads(|| {
+        knn::knn_shapley_with_utility(
+            train_slice,
+            train_targets_slice,
+            n,
+            dim,
+            queries_slice,
+            query_targets_slice,
+            m,
+            query_dim,
+            k,
+            query_batch_size,
+            max_queries,
+            seed,
+            kernel,
+            sybil_epsilon,
+        )
+    })
     .map_err(core_err_to_py)?;
     Ok(build_py_result(result))
 }
