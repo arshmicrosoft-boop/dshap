@@ -253,6 +253,52 @@ impl MerkleAccumulator {
     pub fn root_hex(&self) -> String {
         hex::encode(self.root())
     }
+
+    /// Export the accumulator's frontier as `(hex_hash, size)` pairs, sorted
+    /// largest-first. At most `log2(N)` entries — 64 hashes for any real
+    /// dataset. This is the compact checkpoint state needed to resume the
+    /// accumulator without re-hashing previously processed data.
+    pub fn peaks(&self) -> Vec<(String, u64)> {
+        self.peaks
+            .iter()
+            .map(|(hash, size)| (hex::encode(hash), *size))
+            .collect()
+    }
+
+    /// Rebuild an accumulator from exported peaks. Validates that sizes are
+    /// strictly decreasing powers of two.
+    pub fn from_peaks(peaks: &[(String, u64)]) -> Result<Self> {
+        let mut out = Self::new();
+        let mut previous: Option<u64> = None;
+        let mut total_count: u64 = 0;
+        for (hex_hash, size) in peaks {
+            if *size == 0 || !size.is_power_of_two() {
+                return Err(DshapCoreError::Merkle(format!(
+                    "checkpoint peak size {size} is not a power of two"
+                )));
+            }
+            if let Some(prev) = previous && *size >= prev {
+                return Err(DshapCoreError::Merkle(format!(
+                    "checkpoint peaks must be strictly decreasing, got {size} after {prev}"
+                )));
+            }
+            previous = Some(*size);
+            total_count += size;
+            let bytes = hex::decode(hex_hash)
+                .map_err(|e| DshapCoreError::Merkle(format!("invalid peak hash: {e}")))?;
+            if bytes.len() != 32 {
+                return Err(DshapCoreError::Merkle(format!(
+                    "checkpoint peak hash is not 32 bytes (got {})",
+                    bytes.len()
+                )));
+            }
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            out.peaks.push((arr, *size));
+        }
+        out.count = total_count;
+        Ok(out)
+    }
 }
 
 /// High-level Merkle tree builder that sorts rows by `row_id` and produces

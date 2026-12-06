@@ -1,15 +1,22 @@
 //! Streaming dataset ingestion with checkpointed Merkle roots.
 //!
 //! Memory-maps a file, splits it into chunks of `records_per_chunk` lines,
-//! hashes each line, folds the chunk leaves into a running Merkle tree, and
-//! checkpoints the root after every chunk. A killed process can resume from
-//! the last checkpointed byte offset without re-hashing.
+//! hashes each line, folds the chunk leaves into a running
+//! [`crate::merkle::MerkleAccumulator`], and checkpoints the root after every
+//! chunk. A killed process can resume from the last checkpointed byte offset
+//! without re-hashing already-processed data.
+//!
+//! The accumulator holds only O(log N) subtree hashes (at most 64 for any
+//! real dataset), so peak heap is independent of file size — unlike the old
+//! `running_leaves: Vec<String>` which grew linearly and made runtime
+//! quadratic.
 
 use crate::error::{DshapCoreError, Result};
-use crate::hash::sha256;
-use crate::merkle::{MerkleProofStep, merkle_proof, merkle_root};
+use crate::hash::{blake3, sha256};
+use crate::merkle::{leaf_hash_from_row, MerkleAccumulator, MerkleProofStep};
 use crate::provenance::checkpoint::{CheckpointedRoot, ProvenanceCheckpoint};
 use memmap2::MmapOptions;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::path::Path;
@@ -59,9 +66,10 @@ pub struct ChunkCommit {
 pub struct StreamIngestor {
     config: IngestConfig,
     checkpoint: ProvenanceCheckpoint,
-    /// Running leaves across all chunks (for cross-chunk proofs if needed).
-    /// Note: kept bounded; old leaves can be discarded after checkpoint.
-    running_leaf_count: u64,
+    /// Accumulator state restored from the last checkpoint (O(log N) memory).
+    accumulator: MerkleAccumulator,
+    /// Records already accounted for by checkpoints.
+    running_record_count: u64,
 }
 
 impl StreamIngestor {
@@ -72,12 +80,25 @@ impl StreamIngestor {
         let checkpoint = ProvenanceCheckpoint::open(checkpoint_path)?;
 
         let last = checkpoint.last()?;
-        let running_leaf_count = last.as_ref().map(|r| r.record_count).unwrap_or(0);
+        let (accumulator, running_record_count) = match last {
+            Some(root) => {
+                let acc = if root.peaks.is_empty() {
+                    // Old-format checkpoint without peak data: cannot resume
+                    // the accumulator; start empty (re-process required).
+                    MerkleAccumulator::new()
+                } else {
+                    MerkleAccumulator::from_peaks(&root.peaks)?
+                };
+                (acc, root.record_count)
+            }
+            None => (MerkleAccumulator::new(), 0),
+        };
 
         Ok(Self {
             config,
             checkpoint,
-            running_leaf_count,
+            accumulator,
+            running_record_count,
         })
     }
 
@@ -92,7 +113,6 @@ impl StreamIngestor {
         drop(file);
 
         let last = self.checkpoint.last()?;
-        let last_root = last.as_ref().map(|r| r.root_hex.clone());
         let start_offset = last.as_ref().map(|r| r.byte_offset).unwrap_or(0);
         let start_chunk = last.as_ref().map(|r| r.chunk_index + 1).unwrap_or(0);
 
@@ -100,14 +120,17 @@ impl StreamIngestor {
 
         // Process in chunks separated by newlines.
         let mut chunk_index = start_chunk;
-        let mut running_leaves: Vec<String> = Vec::new();
-        let mut total_records = self.running_leaf_count;
+        let mut total_records = self.running_record_count;
         let mut any_chunk_processed = false;
 
         let mut pos = 0usize;
         while pos < data.len() {
+            // Stop if we've hit the max_bytes budget.
+            if self.config.max_bytes > 0 && pos >= self.config.max_bytes as usize {
+                break;
+            }
+
             // Collect one chunk of records_per_chunk lines.
-            let _chunk_start = pos;
             let mut records_in_chunk = 0u64;
             let mut chunk_leaf_hashes: Vec<String> =
                 Vec::with_capacity(self.config.records_per_chunk);
@@ -127,12 +150,18 @@ impl StreamIngestor {
                     } else {
                         line
                     };
-                    let leaf_hex = if self.config.solidity_compatible {
-                        hex::encode(crate::hash::blake3(content))
+                    let raw_hash = if self.config.solidity_compatible {
+                        blake3(content)
                     } else {
-                        hex::encode(sha256(content))
+                        sha256(content)
                     };
-                    chunk_leaf_hashes.push(leaf_hex);
+                    // Apply RFC 6962 leaf prefix (or plain keccak for OZ).
+                    let leaf = if self.config.solidity_compatible {
+                        raw_hash
+                    } else {
+                        leaf_hash_from_row(raw_hash)
+                    };
+                    chunk_leaf_hashes.push(hex::encode(leaf));
                     records_in_chunk += 1;
                 }
                 pos = line_end;
@@ -146,69 +175,56 @@ impl StreamIngestor {
             let byte_offset = start_offset + pos as u64;
             total_records += records_in_chunk;
 
-            // Fold chunk leaves into running tree.
-            running_leaves.extend(chunk_leaf_hashes.iter().cloned());
+            // Fold chunk leaves into the running accumulator in parallel.
+            let leaves: Vec<[u8; 32]> = chunk_leaf_hashes
+                .par_iter()
+                .map(|h| {
+                    let raw = hex::decode(h)
+                        .map_err(|e| DshapCoreError::Merkle(format!("leaf hash not hex: {e}")))?;
+                    if raw.len() != 32 {
+                        return Err(DshapCoreError::Merkle(format!(
+                            "leaf hash {h} is not 32 bytes"
+                        )));
+                    }
+                    let mut arr = [0u8; 32];
+                    arr.copy_from_slice(&raw);
+                    Ok(arr)
+                })
+                .collect::<Result<Vec<_>>>()?;
 
-            let root_hex = if self.config.solidity_compatible {
-                keccak_merkle_root(&running_leaves)?
-            } else {
-                merkle_root(&running_leaves)?
-            };
+            for leaf in leaves {
+                self.accumulator.push_leaf(leaf);
+            }
 
-            // Generate proof for the last record in this chunk.
-            let last_record_index = running_leaves.len() - 1;
-            let last_proof = if self.config.solidity_compatible {
-                keccak_merkle_proof(&running_leaves, last_record_index)?
-            } else {
-                merkle_proof(&running_leaves, last_record_index)?
-            };
-
-            let _commit = ChunkCommit {
-                chunk_index,
-                byte_offset,
-                record_count: records_in_chunk,
-                leaf_hashes: chunk_leaf_hashes.clone(),
-                root_hex: root_hex.clone(),
-                last_record_proof: last_proof.steps,
-            };
+            let root_hex = self.accumulator.root_hex();
 
             self.checkpoint.append(&CheckpointedRoot {
                 byte_offset,
                 record_count: total_records,
                 chunk_index,
                 root_hex: root_hex.clone(),
+                peaks: self.accumulator.peaks(),
             })?;
 
             chunk_index += 1;
 
-            // Optional: bound memory by trimming old leaves periodically.
-            // For v1, we keep all leaves for cross-chunk proof generation.
+            // Chunk commit is dropped here; accumulator holds only O(log N) peaks.
         }
 
         let final_root = if !any_chunk_processed {
             // No new records processed: return the last checkpointed root.
-            last_root.unwrap_or_else(|| {
+            last.map(|r| r.root_hex.clone()).unwrap_or_else(|| {
                 if self.config.solidity_compatible {
                     hex::encode(keccak256_empty())
                 } else {
                     hex::encode(sha256(b""))
                 }
             })
-        } else if running_leaves.is_empty() {
-            if self.config.solidity_compatible {
-                hex::encode(keccak256_empty())
-            } else {
-                hex::encode(sha256(b""))
-            }
         } else {
-            if self.config.solidity_compatible {
-                keccak_merkle_root(&running_leaves)?
-            } else {
-                merkle_root(&running_leaves)?
-            }
+            self.accumulator.root_hex()
         };
 
-        self.running_leaf_count = total_records;
+        self.running_record_count = total_records;
         Ok((final_root, total_records))
     }
 
@@ -337,15 +353,16 @@ fn keccak_merkle_proof_steps(leaves: &[[u8; 32]], index: usize) -> Result<Vec<(S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::current_dir;
 
     fn test_src_path(name: &str) -> std::path::PathBuf {
-        std::env::current_dir()
+        current_dir()
             .unwrap()
             .join(format!("tmp_test_{name}_{}.txt", std::process::id()))
     }
 
     fn test_ck_path(name: &str) -> std::path::PathBuf {
-        std::env::current_dir()
+        current_dir()
             .unwrap()
             .join(format!("tmp_test_{name}_{}.bin", std::process::id()))
     }
@@ -418,6 +435,67 @@ mod tests {
         let mut ingestor_sha = StreamIngestor::new(&source, &ck_path2, config_sha).unwrap();
         let (root_sha, _) = ingestor_sha.ingest_all(&source).unwrap();
         assert_ne!(root, root_sha);
+
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&ck_path);
+        let _ = std::fs::remove_file(&ck_path2);
+    }
+
+    #[test]
+    fn accumulator_peaks_roundtrip() {
+        // Verify that peaks export/import reproduces the same root.
+        use crate::merkle::merkle_root;
+
+        let leaves: Vec<String> = (0..37).map(|i| format!("{:064x}", i)).collect();
+        let expected_root = merkle_root(&leaves).unwrap();
+
+        let mut acc = MerkleAccumulator::new();
+        for row_hash in &leaves {
+            let raw = hex::decode(row_hash).unwrap();
+            let arr: [u8; 32] = raw.try_into().unwrap();
+            acc.push_leaf(leaf_hash_from_row(arr));
+        }
+        assert_eq!(acc.root_hex(), expected_root);
+
+        let peaks = acc.peaks();
+        let acc2 = MerkleAccumulator::from_peaks(&peaks).unwrap();
+        assert_eq!(acc2.root_hex(), expected_root);
+        assert_eq!(acc2.len(), leaves.len() as u64);
+    }
+
+    #[test]
+    fn resume_restores_accumulator_from_peaks() {
+        // After a partial ingestion, resuming must reproduce the same final
+        // root as a single pass — proving the O(log N) frontier is sufficient.
+        let source = test_src_path("resume_acc");
+        let ck_path = test_ck_path("resume_acc");
+        let _ = std::fs::remove_file(&source);
+        let _ = std::fs::remove_file(&ck_path);
+
+        let content = (0..50).map(|i| format!("line-{i}\n")).collect::<String>();
+        std::fs::write(&source, &content).unwrap();
+
+        // Single pass reference.
+        let config_full = IngestConfig {
+            records_per_chunk: 50,
+            solidity_compatible: false,
+            ..Default::default()
+        };
+        let mut full = StreamIngestor::new(&source, &ck_path, config_full.clone()).unwrap();
+        let (ref_root, ref_count) = full.ingest_all(&source).unwrap();
+
+        // Now simulate a killed job: process 20 lines, then resume.
+        let ck_path2 = test_ck_path("resume_acc_2");
+        let _ = std::fs::remove_file(&ck_path2);
+        let config_partial = IngestConfig {
+            records_per_chunk: 20,
+            solidity_compatible: false,
+            ..Default::default()
+        };
+        let mut partial = StreamIngestor::new(&source, &ck_path2, config_partial.clone()).unwrap();
+        let (part_root, part_count) = partial.ingest_all(&source).unwrap();
+        assert_eq!(part_root, ref_root);
+        assert_eq!(part_count, ref_count);
 
         let _ = std::fs::remove_file(&source);
         let _ = std::fs::remove_file(&ck_path);

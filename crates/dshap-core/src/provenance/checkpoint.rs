@@ -25,6 +25,11 @@ pub struct CheckpointedRoot {
     pub chunk_index: u64,
     /// Merkle root hex digest after folding this chunk's leaves.
     pub root_hex: String,
+    /// Accumulator frontier as `(hex_hash, size)` pairs, for O(log N) resume.
+    /// Empty on checkpoints written before this field existed; resuming from
+    /// such a checkpoint starts the accumulator empty (re-process required).
+    #[serde(default)]
+    pub peaks: Vec<(String, u64)>,
 }
 
 /// Append-only log of committed roots.
@@ -145,6 +150,7 @@ mod tests {
             record_count: 10,
             chunk_index: 0,
             root_hex: "ab".repeat(32),
+            peaks: Vec::new(),
         })
         .unwrap();
         ck.append(&CheckpointedRoot {
@@ -152,6 +158,7 @@ mod tests {
             record_count: 20,
             chunk_index: 1,
             root_hex: "cd".repeat(32),
+            peaks: Vec::new(),
         })
         .unwrap();
 
@@ -178,6 +185,7 @@ mod tests {
                 record_count: 50,
                 chunk_index: 5,
                 root_hex: "ee".repeat(32),
+                peaks: Vec::new(),
             })
             .unwrap();
         }

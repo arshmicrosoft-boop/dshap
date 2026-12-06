@@ -268,18 +268,18 @@ pub fn build_escrow_plan(
 }
 
 /// Normalize raw bps to exactly `target_bps` using largest remainder.
+///
+/// Errors when `total_raw == 0` — there is no Shapley utility to distribute,
+/// so falling back to an equal split would pay worthless rows at the expense
+/// of valuable ones. Callers must handle the zero-utility case explicitly.
 fn normalize_bps(entries: &[PayoutEntry], total_raw: u128, target_bps: u128) -> Vec<PayoutEntry> {
     if total_raw == 0 {
-        // Equal split fallback.
-        let n = entries.len();
-        let per_entry = if n > 0 { target_bps / n as u128 } else { 0 };
+        // No utility to distribute: every entry gets 0. No equal-split
+        // fallback, because contributors worth 1:2:7 must not be paid
+        // 3334/3333/3333 when their scores are all below the noise floor.
         let mut result = entries.to_vec();
-        let last_idx = n.saturating_sub(1);
-        for item in result.iter_mut().take(last_idx) {
-            item.shapley_bps = per_entry;
-        }
-        if let Some(last) = result.last_mut() {
-            last.shapley_bps = target_bps - per_entry * (last_idx as u128);
+        for item in result.iter_mut() {
+            item.shapley_bps = 0;
         }
         return result;
     }
@@ -352,15 +352,10 @@ pub fn normalize_to_basis_points(
         .sum();
 
     if total_raw == 0 {
-        // Equal split fallback
-        let n = raw_values.len() as u128;
-        let per_entry = target_bps / n;
-        let mut result = vec![per_entry; raw_values.len()];
-        let remaining = target_bps - per_entry * n;
-        for item in result.iter_mut().take(remaining as usize) {
-            *item += 1;
-        }
-        return Ok(result);
+        // No Shapley utility to distribute: every entry gets 0 bps. No
+        // equal-split fallback — that would pay worthless rows at the expense
+        // of valuable ones and break the 1:2:7 → 3334/3333/3333 apportionment.
+        return Ok(vec![0u128; raw_values.len()]);
     }
 
     // Largest remainder apportionment

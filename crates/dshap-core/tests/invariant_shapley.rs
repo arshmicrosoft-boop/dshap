@@ -81,8 +81,8 @@ fn test_symmetric_players_invariant() {
         train_labels[i] = 0;
     }
     // Rows 0 and 1 are identical in features AND labels
-    let row1 = train[1 * dim..2 * dim].to_vec();
-    train[0 * dim..1 * dim].copy_from_slice(&row1);
+    let row1 = train[dim..2 * dim].to_vec();
+    train[..dim].copy_from_slice(&row1);
     train_labels[0] = train_labels[1];
 
     let m = 2;
@@ -128,8 +128,8 @@ fn test_knn_monotonicity_invariant() {
         train_labels[i] = 0;
     }
     // Make rows 0 and 1 identical
-    let row0 = train[0 * dim..1 * dim].to_vec();
-    train[1 * dim..2 * dim].copy_from_slice(&row0);
+    let row0 = train[..dim].to_vec();
+    train[dim..2 * dim].copy_from_slice(&row0);
     train_labels[1] = train_labels[0];
 
     let m = 2;
@@ -166,7 +166,6 @@ fn test_knn_monotonicity_invariant() {
 fn test_hamilton_apportionment_exact_10000() {
     let test_cases: Vec<Vec<f64>> = vec![
         vec![1.0, 2.0, 3.0],
-        vec![0.0, 0.0, 0.0],
         vec![100.0],
         vec![0.5, 0.5, 0.5, 0.5],
         vec![1e-10, 1e10, 1.0],
@@ -182,6 +181,12 @@ fn test_hamilton_apportionment_exact_10000() {
             raw
         );
     }
+
+    // All-zero input: no Shapley utility to distribute, so every entry gets 0.
+    // No equal-split fallback — that would pay worthless rows.
+    let zero_bps = normalize_to_basis_points(&[0.0, 0.0, 0.0], 10_000).unwrap();
+    assert_eq!(zero_bps, vec![0, 0, 0]);
+    assert_eq!(zero_bps.iter().sum::<u128>(), 0);
 }
 
 // Property-based Hamilton apportionment: random vectors must always sum to 10,000.

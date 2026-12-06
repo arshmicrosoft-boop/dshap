@@ -96,113 +96,120 @@ fn eval_utility(kernel: UtilityKernel, y_train: f64, y_val: f64) -> f64 {
 
 
 
-/// Case-B Sybil resistance: pre-recurrence cluster coalescing for a single
-/// query column.
+/// First-seen deduplication: mark rows that are within `eps` Euclidean
+/// distance of any earlier row (lower index) as clones.
 ///
-/// Groups contiguous near-duplicate neighbours (within `eps` euclidean
-/// distance of the cluster anchor) into representative clusters, computes
-/// each cluster's mean utility `ū(C_r) = (1/|C_r|) Σ u(z, z_val)`, runs the
-/// exact 1-D backward recurrence over the `n_clusters` unique clusters, and
-/// scatters `φ(C_r) / |C_r|` back to every member row.
+/// Returns a `Vec<bool>` where `true` means the row is unique (kept for the
+/// recurrence) and `false` means it is a clone/near-duplicate (dropped,
+/// receives `0.0` Shapley value).
 ///
-/// This preserves the Efficiency Axiom exactly
-/// (`Σ φ_i ≡ ν(D_dedup) − ν(∅)`) and prevents K-neighborhood griefing: 100
-/// Sybil clones occupy only **one** slot in the top-`K`, so honest neighbours
-/// at ranks `2..K` cannot be pushed out.
+/// The first-seen row in each near-duplicate cluster keeps **100%** of the
+/// cluster's Shapley value; every later copy gets `0.0`. This prevents the
+/// clone-farming attack where 5 copycat accounts split a cluster's payout and
+/// collectively walk away with most of the reward.
 ///
-/// `phi_sum` and `full_total` are accumulated in place.
-#[allow(clippy::neg_cmp_op_on_partial_ord, clippy::too_many_arguments)]
-fn sybil_col_recurrence(
-    order: &Array2<usize>,
-    dist: &Array2<f64>,
+/// Complexity: O(n² · d) in the worst case, run once per valuation (not per
+/// query), so it is a pre-filter, not part of the hot recurrence path.
+fn filter_first_seen_unique(
     x: &Array2<f64>,
-    indicators: &Array2<f64>,
-    eps: f64,
+    n_train: usize,
+    dim: usize,
+    sybil_epsilon: f64,
+) -> Vec<bool> {
+    if sybil_epsilon <= 0.0 {
+        return vec![true; n_train];
+    }
+    let eps_sq = sybil_epsilon * sybil_epsilon;
+    let mut is_unique = vec![true; n_train];
+
+    'outer: for j in 0..n_train {
+        if !is_unique[j] {
+            continue;
+        }
+        let cand = x.row(j);
+        for i in 0..j {
+            if !is_unique[i] {
+                continue;
+            }
+            let orig = x.row(i);
+            let mut dist_sq = 0.0f64;
+            for d in 0..dim {
+                let diff = cand[d] - orig[d];
+                dist_sq += diff * diff;
+            }
+            if dist_sq <= eps_sq {
+                // Row `j` is a clone/near-duplicate of earlier row `i`; drop `j`
+                // completely — it receives 0.0 Shapley value and is excluded
+                // from the K-neighborhood entirely.
+                is_unique[j] = false;
+                continue 'outer;
+            }
+        }
+    }
+    is_unique
+}
+
+/// Run the exact 1-D backward recurrence over a filtered (unique) neighbour
+/// list for one query column, scattering results into `phi_sum`.
+///
+/// `unique_order` contains training-row indices in distance-closest-first
+/// order, with clones already removed. `unique_utils[t]` is the utility of
+/// `unique_order[t]` for this query.
+///
+/// The full coalition value `ν(D_dedup)` is accumulated into `full_total`.
+#[allow(clippy::too_many_arguments)]
+fn sybil_recurrence_unique(
+    unique_order: &[usize],
+    unique_utils: &[f64],
     k: usize,
-    qi: usize,
     phi_sum: &mut [f64],
     full_total: &mut f64,
 ) {
-    let n = order.nrows();
-    let dim = x.ncols();
-
-    // 1. Coalesce column `qi` into contiguous clusters.
-    let mut i = 0;
-    let mut cluster_of = vec![0usize; n];
-    let mut cluster_utils: Vec<f64> = Vec::new();
-    let mut cluster_sizes: Vec<usize> = Vec::new();
-    let mut next_cluster = 0usize;
-    while i < n {
-        let anchor_idx = order[[i, qi]];
-        let anchor_row = x.row(anchor_idx);
-        let anchor_dist = dist[[i, qi]].max(0.0).sqrt();
-        let mut j = i + 1;
-        while j < n {
-            if dist[[j, qi]].max(0.0).sqrt() > anchor_dist + eps {
-                break;
-            }
-            let cand_idx = order[[j, qi]];
-            let cand_row = x.row(cand_idx);
-            let mut d2 = 0.0f64;
-            for d in 0..dim {
-                let diff = anchor_row[d] - cand_row[d];
-                d2 += diff * diff;
-            }
-            if d2.sqrt() <= eps {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        let cluster_size = j - i;
-        let mut util_sum = 0.0f64;
-        for t in i..j {
-            cluster_of[t] = next_cluster;
-            util_sum += indicators[[t, qi]];
-        }
-        cluster_utils.push(util_sum / cluster_size as f64);
-        cluster_sizes.push(cluster_size);
-        next_cluster += 1;
-        i = j;
+    let n_unique = unique_utils.len();
+    if n_unique == 0 {
+        return;
     }
 
-    let n_clusters = cluster_utils.len();
-    let kk = k.min(n_clusters);
-    let n_f64 = n_clusters as f64;
+    let kk = k.min(n_unique);
+    let n_f64 = n_unique as f64;
 
-    // 2. Full coalition value over coalesced clusters: ν(D_dedup).
-    let cnt: f64 = cluster_utils.iter().take(kk).sum();
+    // Full coalition value over unique rows: ν(D_dedup) = mean of top-K utilities.
+    let cnt: f64 = unique_utils.iter().take(kk).sum();
     *full_total += cnt / kk as f64;
 
-    // 3. Exact 1-D backward recurrence over clusters.
-    let base = cluster_utils[n_clusters - 1] / n_f64;
-    let mut difference = vec![0.0f64; n_clusters - 1];
+    // Exact 1-D backward recurrence over unique rows.
+    let base = unique_utils[n_unique - 1] / n_f64;
+    let mut difference = vec![0.0f64; n_unique.saturating_sub(1)];
     for (t, val) in difference.iter_mut().enumerate() {
-        *val = cluster_utils[t] - cluster_utils[t + 1];
-    }
-    if let Ok(ratios) = knn_ratio_vector(n_clusters, k) {
-        for (p, &r) in ratios.iter().enumerate() {
-            difference[p] *= r;
+        if t + 1 < n_unique {
+            *val = unique_utils[t] - unique_utils[t + 1];
         }
     }
-    let mut values = vec![0.0f64; n_clusters - 1];
+    if let Ok(ratios) = knn_ratio_vector(n_unique, k) {
+        for (p, &r) in ratios.iter().enumerate() {
+            if p < difference.len() {
+                difference[p] *= r;
+            }
+        }
+    }
+    let mut values = vec![0.0f64; n_unique.saturating_sub(1)];
     let mut acc = 0.0f64;
-    for t in (0..n_clusters - 1).rev() {
+    for t in (0..n_unique.saturating_sub(1)).rev() {
         acc += difference[t];
         values[t] = acc;
     }
-    let mut cluster_stack = vec![0.0f64; n_clusters];
-    for (t, val) in cluster_stack.iter_mut().enumerate().take(n_clusters - 1) {
-        *val = values[t] + base;
-    }
-    cluster_stack[n_clusters - 1] = base;
 
-    // 4. Scatter φ(C_r) / |C_r| back to every member row: every row in cluster
-    // r receives cluster_stack[r] / |C_r|.
-    for t in 0..n {
-        let row_idx = order[[t, qi]];
-        let c = cluster_of[t];
-        phi_sum[row_idx] += cluster_stack[c] / cluster_sizes[c] as f64;
+    // Scatter φ back to original row indices. Unique rows keep their φ value;
+    // clones (not in `unique_order`) receive nothing — they stay at 0.0 in
+    // `phi_sum` because we never add to them.
+    let last_idx = n_unique - 1;
+    for (t, &row_idx) in unique_order.iter().enumerate() {
+        let phi_val = if t == last_idx {
+            base
+        } else {
+            values[t] + base
+        };
+        phi_sum[row_idx] += phi_val;
     }
 }
 
@@ -438,6 +445,14 @@ pub fn knn_shapley_with_utility(
     let mut phi_sum = vec![0.0f64; n];
     let mut full_total = 0.0f64;
 
+    // First-seen deduplication mask: depends only on the training data, not
+    // on any query. Computed once, reused for every query batch.
+    let is_unique = if let Some(eps) = sybil_epsilon {
+        filter_first_seen_unique(&x, n, dim, eps)
+    } else {
+        vec![true; n]
+    };
+
     for start in (0..m).step_by(batch) {
         let stop = (start + batch).min(m);
         let q = q_all.slice(ndarray::s![start..stop, ..]).to_owned();
@@ -538,16 +553,28 @@ pub fn knn_shapley_with_utility(
             }
         }
 
-        // Sybil-cluster handling: Case B — pre-recurrence cluster coalescing.
+        // Sybil-cluster handling: first-seen deduplication, then the exact
+        // 1-D recurrence over unique rows only. Clones receive 0.0 and are
+        // excluded from the K-neighborhood entirely.
         if let Some(eps) = sybil_epsilon {
-            // Coalesce near-duplicates, run the 1-D recurrence over clusters,
-            // and scatter φ(C_r)/|C_r| back to rows. Skips the vectorized
-            // stack scatter below.
-            for qi in 0..(stop - start) {
-                sybil_col_recurrence(
-                    &order, &distance, &x, &indicators, eps, k, qi,
-                    &mut phi_sum, &mut full_total,
-                );
+            if eps > 0.0 {
+                for qi in 0..(stop - start) {
+                    // Build the filtered neighbour order: unique rows only,
+                    // in distance-closest-first order for this query column.
+                    let mut unique_order: Vec<usize> = Vec::with_capacity(n);
+                    let mut unique_utils: Vec<f64> = Vec::with_capacity(n);
+                    for ni in 0..n {
+                        let row_idx = order[[ni, qi]];
+                        if is_unique[row_idx] {
+                            unique_order.push(row_idx);
+                            unique_utils.push(indicators[[ni, qi]]);
+                        }
+                    }
+                    sybil_recurrence_unique(
+                        &unique_order, &unique_utils, k,
+                        &mut phi_sum, &mut full_total,
+                    );
+                }
             }
         } else {
             // phi_sum += bincount(order32.reshape(-1), weights=stack.reshape(-1), minlength=n)
@@ -611,7 +638,7 @@ mod tests {
     #[test]
     fn ratio_vector_matches_python() {
         // k=2, n=5 -> min(2, i)/i/2 for i = 1..4
-        let expected = vec![0.5, 0.5, 1.0 / 3.0, 0.25];
+        let expected = [0.5, 0.5, 1.0 / 3.0, 0.25];
         let got = knn_ratio_vector(5, 2).unwrap();
         assert_eq!(got.len(), 4);
         for (e, g) in expected.iter().zip(got.iter()) {
@@ -720,10 +747,12 @@ mod tests {
     }
 
     #[test]
-    fn sybil_cluster_discount_splits_clone_payout() {
+    fn sybil_cluster_discount_first_seen_winner_take_all() {
         // Three near-identical rows at distance ~0 from the query plus one
-        // far row. Without the discount, clones each capture the same share;
-        // with it, each captures 1/3 of the shared slice.
+        // far row. The first-seen row (index 0) keeps 100% of the cluster's
+        // Shapley value; clones (indices 1, 2) get 0.0. This prevents the
+        // clone-farming attack where copycats split a cluster's payout and
+        // collectively take most of the reward.
         let train = vec![0.0f64, 1e-9, -1e-9, 100.0];
         let train_l = vec![1i64, 1, 1, 1];
         let queries = vec![0.0f64];
@@ -749,28 +778,46 @@ mod tests {
         )
         .unwrap();
 
-        // Clones remain symmetric: coalescing treats them as one cluster.
-        assert!((discounted.phi[0] - discounted.phi[1]).abs() < 1e-12);
-        assert!((discounted.phi[1] - discounted.phi[2]).abs() < 1e-12);
-        // Efficiency is preserved EXACTLY even with sybil discounting:
-        // Σ φ_i ≡ ν(D_dedup) − ν(∅). Case A (post-recurrence division)
-        // would violate this.
+        // First-seen row (index 0) keeps the cluster value; clones get 0.0.
+        assert!(
+            (discounted.phi[1] - 0.0).abs() < 1e-12,
+            "clone 1 must receive 0.0, got {}",
+            discounted.phi[1]
+        );
+        assert!(
+            (discounted.phi[2] - 0.0).abs() < 1e-12,
+            "clone 2 must receive 0.0, got {}",
+            discounted.phi[2]
+        );
+        assert!(
+            discounted.phi[0] > 0.0,
+            "first-seen row must receive positive value, got {}",
+            discounted.phi[0]
+        );
+
+        // Efficiency is preserved exactly: Σ φ_i ≡ ν(D_dedup) − ν(∅).
         assert!(
             (discounted.phi.iter().sum::<f64>() - discounted.nu_full).abs() < 1e-9,
             "efficiency violated: sum={} nu_full={}",
             discounted.phi.iter().sum::<f64>(),
             discounted.nu_full
         );
-        // The sybil defense prevents clone inflation: the clone group's total
-        // under coalescing does not exceed the undiscounted total. Without the
-        // defense, 3 clones grab 0.75; with coalescing they occupy one K-slot
-        // and grab only 0.5 — cloning yields zero net gain.
-        let discounted_total = discounted.phi[0] + discounted.phi[1] + discounted.phi[2];
-        let base_total = base.phi[0] + base.phi[1] + base.phi[2];
+
+        // Clone total is zero — cloning yields zero net payout gain.
+        let clone_total = discounted.phi[1] + discounted.phi[2];
         assert!(
-            discounted_total <= base_total + 1e-9,
-            "clone total inflated: discounted={} base={}",
-            discounted_total,
+            clone_total.abs() < 1e-12,
+            "clones collectively received {clone_total}, expected 0.0"
+        );
+
+        // First-seen row's value under dedup should not exceed its undiscounted
+        // share by more than the cluster consolidation effect.
+        let base_total = base.phi[0] + base.phi[1] + base.phi[2];
+        let dedup_total = discounted.phi[0]; // clones are 0
+        assert!(
+            dedup_total <= base_total + 1e-9,
+            "dedup total inflated: dedup={} base={}",
+            dedup_total,
             base_total
         );
     }
