@@ -22,6 +22,7 @@ import tempfile
 import time
 
 import dshap_python as dshap
+import numpy as np
 
 REPEATS = 3
 
@@ -76,39 +77,43 @@ def bench_ingestion(num_lines: int = 1_000_000) -> tuple[float, float, float]:
         return size_mb, py_time, rs_time
     finally:
         import os
+
         os.unlink(path)
 
 
 def bench_knn_shapley(
     n_train: int = 4_000, n_val: int = 400, dim: int = 64, k: int = 10
 ) -> tuple[float, float]:
-    """Benchmark pure Python/NumPy vs Rust exact KNN-Shapley recurrence."""
-    rng = __import__("numpy").random.default_rng(42)
-    x_train = rng.standard_normal((n_train, dim)).astype(__import__("numpy").float64)
-    y_train = rng.integers(0, 5, size=n_train).astype(__import__("numpy").int64)
-    x_val = rng.standard_normal((n_val, dim)).astype(__import__("numpy").float64)
-    y_val = rng.integers(0, 5, size=n_val).astype(__import__("numpy").int64)
+    """
+    Benchmark two implementations side by side:
 
-    # 1. Pure Python / NumPy loop (KNN-Shapley backward recurrence)
-    np_ = __import__("numpy")
+    1. Vectorized NumPy (dshap.knn.exact.knn_shapley) — the honest baseline.
+    2. Rust exact KNN-Shapley via PyO3 bindings (knn_shapley_py).
 
-    def python_knn() -> None:
-        phi_py = np_.zeros(n_train, dtype=np_.float64)
-        for j in range(n_val):
-            dists = np_.sum((x_train - x_val[j]) ** 2, axis=1)
-            order = np_.argsort(dists, kind="mergesort")
-            s = np_.zeros(n_train, dtype=np_.float64)
-            s[n_train - 1] = float(y_train[order[n_train - 1]] == y_val[j]) / n_train
-            for i in range(n_train - 2, -1, -1):
-                match_i = float(y_train[order[i]] == y_val[j])
-                match_next = float(y_train[order[i + 1]] == y_val[j])
-                s[i] = s[i + 1] + (match_i - match_next) * min(k, i + 1) / (k * (i + 1))
-            for i in range(n_train):
-                phi_py[order[i]] += s[i] / n_val
+    Returns (numpy_time, rust_time).
+    """
+    rng = np.random.default_rng(42)
+    x_train = rng.standard_normal((n_train, dim)).astype(np.float64)
+    y_train = rng.integers(0, 5, size=n_train).astype(np.int64)
+    x_val = rng.standard_normal((n_val, dim)).astype(np.float64)
+    y_val = rng.integers(0, 5, size=n_val).astype(np.int64)
 
-    py_time = median_seconds(python_knn)
+    from dshap.knn.exact import knn_shapley as numpy_knn_shapley
 
-    # 2. Rust Exact KNN-Shapley via PyO3 bindings
+    # 1. Vectorized NumPy (dshap.knn.exact) — the honest baseline
+    def numpy_knn() -> None:
+        numpy_knn_shapley(
+            train=x_train,
+            train_labels=y_train,
+            queries=x_val,
+            query_labels=y_val,
+            k=k,
+            precision="float64",
+        )
+
+    np_time = median_seconds(numpy_knn)
+
+    # 2. Rust exact KNN-Shapley via PyO3 bindings (discrete kernel)
     def rust_knn() -> None:
         dshap.knn_shapley_py(
             x_train.ravel().tolist(),  # train
@@ -124,15 +129,16 @@ def bench_knn_shapley(
 
     rs_time = median_seconds(rust_knn)
 
-    return py_time, rs_time
+    return np_time, rs_time
 
 
 def main() -> None:
     size_mb, py_ing, rs_ing = bench_ingestion()
-    py_knn, rs_knn = bench_knn_shapley()
+    np_knn, rs_knn = bench_knn_shapley()
+    n_train, n_val, dim, k = 4_000, 400, 64, 10
 
     print("\n### Live Benchmark Results (copy to README.md)\n")
-    print("| Workload | Pure Python | `dshap-core` (Rust) | Speedup |")
+    print("| Workload | Vectorized NumPy | `dshap-core` (Rust) | Speedup |")
     print("| :--- | :---: | :---: | :---: |")
     print(
         f"| **1M Rows Ingestion + Leaf Hash ({size_mb:.1f} MB)** | "
@@ -140,8 +146,8 @@ def main() -> None:
         f"**{rs_ing:.3f}s ({size_mb / rs_ing:.1f} MB/s)** | **{py_ing / rs_ing:.1f}x** |"
     )
     print(
-        f"| **Exact KNN-Shapley (4,000 x 400 x 64d)** | "
-        f"{py_knn:.2f}s | **{rs_knn:.3f}s** | **{py_knn / rs_knn:.1f}x** |"
+        f"| **Exact KNN-Shapley ({n_train:,} x {n_val:,} x {dim}d)** | "
+        f"{np_knn:.2f}s | **{rs_knn:.3f}s** | **{np_knn / rs_knn:.1f}x** |"
     )
     print()
 

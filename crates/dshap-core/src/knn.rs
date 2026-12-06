@@ -9,7 +9,9 @@
 //! - `recurrence` when `N >= K`: vectorised reverse cumulative sum per query batch.
 
 use crate::error::{DshapCoreError, Result};
-use ndarray::{Array1, Array2, Axis};
+use matrixmultiply::dgemm;
+use ndarray::Array2;
+use rayon::prelude::*;
 
 /// Utility kernel used to score how useful a training row is to a validation
 /// point. The KNN-Shapley recurrence is linear in the per-neighbour utility,
@@ -433,14 +435,21 @@ pub fn knn_shapley_with_utility(
     let batch = query_batch_size.unwrap_or(m).min(m);
     let ratios = knn_ratio_vector(n, k)?;
 
-    // Convert inputs to ndarray for vectorised ops.
+    // Precompute squared norms as raw Vecs (zero-copy, no ndarray overhead).
+    let x_norm: Vec<f64> = train
+        .chunks(dim)
+        .map(|row| row.iter().map(|&v| v * v).sum())
+        .collect();
+    let q_norm: Vec<f64> = q_features
+        .chunks(query_dim)
+        .map(|row| row.iter().map(|&v| v * v).sum())
+        .collect();
+
+    // Convert inputs to ndarray only for first-seen dedup (one-time cost, not
+    // in the hot per-query path). Distance computation uses raw slices with
+    // blocked DGEMM below.
     let x = Array2::from_shape_vec((n, dim), train.to_vec())
         .map_err(|e| DshapCoreError::Knn(format!("train shape error: {e}")))?;
-    let q_all = Array2::from_shape_vec((m, query_dim), q_features)
-        .map_err(|e| DshapCoreError::Knn(format!("queries shape error: {e}")))?;
-
-    let x_norm: Array1<f64> = x.mapv(|v| v * v).sum_axis(Axis(1));
-    let q_norm: Array1<f64> = q_all.mapv(|v| v * v).sum_axis(Axis(1));
 
     let mut phi_sum = vec![0.0f64; n];
     let mut full_total = 0.0f64;
@@ -455,141 +464,168 @@ pub fn knn_shapley_with_utility(
 
     for start in (0..m).step_by(batch) {
         let stop = (start + batch).min(m);
-        let q = q_all.slice(ndarray::s![start..stop, ..]).to_owned();
-        let y_batch = q_targets[start..stop].to_vec();
+        let b_len = stop - start;
 
-        // Squared distance: ||x - q||^2 = ||x||^2 - 2 x·q + ||q||^2
-        let distance = -(2.0 * &x.dot(&q.t()))
-            + x_norm.view().insert_axis(Axis(1))
-            + q_norm.view().insert_axis(Axis(0));
-
-        // Argsort per query column (axis=0): order of training rows by distance.
-        // Build index matrix order[[ni, qi]] = training-row index that is the
-        // ni-th closest to query column qi.
-        let mut order = Array2::<usize>::zeros((n, stop - start));
-        for qi in 0..(stop - start) {
-            let mut col_indices: Vec<usize> = (0..n).collect();
-            col_indices
-                .sort_by(|&a, &b| distance[[a, qi]].total_cmp(&distance[[b, qi]]));
-            for (ni, &idx) in col_indices.iter().enumerate() {
-                order[[ni, qi]] = idx;
-            }
-        }
-        let order32: Vec<i32> = order
-            .iter()
-            .map(|&v| {
-                let clamped = v.min(i32::MAX as usize);
-                clamped as i32
-            })
-            .collect::<Vec<_>>();
-
-        // Utility values: u(neighbour, query) for every (neighbour, query) pair.
-        // indicators shape (n, batch)
-        let mut indicators = Array2::<f64>::zeros((n, stop - start));
-        for qi in 0..(stop - start) {
-            let yq = y_batch[qi];
-            for ni in 0..n {
-                let train_idx = order[[ni, qi]];
-                indicators[[ni, qi]] = eval_utility(kernel, train_targets[train_idx], yq);
-            }
+        // ---- 1. Blocked DGEMM distance matrix ----
+        // dists = -2.0 * (Q_batch @ X^T)  where Q_batch is (b_len x dim),
+        // X is (n x dim) row-major, so X^T is accessed with rsb=1, csb=dim.
+        let mut dists = vec![0.0f64; b_len * n];
+        unsafe {
+            dgemm(
+                b_len,
+                dim,
+                n,
+                -2.0,
+                q_features.as_ptr().add(start * query_dim),
+                query_dim as isize,
+                1,
+                train.as_ptr(),
+                1,
+                dim as isize,
+                0.0,
+                dists.as_mut_ptr(),
+                n as isize,
+                1,
+            );
         }
 
-        // Full coalition: top-K neighbours for every query.
-        // Skipped in sybil mode — `sybil_col_recurrence` accumulates the
-        // coalesced-cluster `full_total` (ν(D_dedup)) per column instead.
+        // Add ||q_j||^2 + ||x_i||^2 and clamp tiny negative rounding to 0.0.
+        dists
+            .par_chunks_mut(n)
+            .enumerate()
+            .for_each(|(qi, row_dists)| {
+                let qn = q_norm[start + qi];
+                for (dist_cell, &tn) in row_dists.iter_mut().zip(x_norm.iter()) {
+                    *dist_cell = (*dist_cell + qn + tn).max(0.0);
+                }
+            });
+
+        if sybil_epsilon.is_none() {
+        // ---- 2. Parallel per-query recurrence with thread-local scratch ----
+        // Each Rayon worker allocates `order` and `s_buf` once (via map_init)
+        // and reuses them for every query in its chunk — zero per-query
+        // heap allocations.
+        let batch_phi: Vec<f64> = dists
+            .par_chunks(n)
+            .enumerate()
+            .map_init(
+                || {
+                    (
+                        vec![0.0f64; n],
+                        (0..n).collect::<Vec<usize>>(),
+                        vec![0.0f64; n],
+                    )
+                },
+                |state, (q_local, q_dists)| {
+                    let (local_phi, order, s_buf) = state;
+                    let q_global = start + q_local;
+                    let q_y = q_targets[q_global];
+
+                    // Reset permutation 0..n without reallocating.
+                    for (idx, slot) in order.iter_mut().enumerate() {
+                        *slot = idx;
+                    }
+
+                    // Sort indices by distance (tie-break by index for
+                    // deterministic symmetry — identical distances always
+                    // order by row index, so duplicate rows are adjacent).
+                    order
+                        .sort_unstable_by(|&a, &b| q_dists[a].total_cmp(&q_dists[b]).then_with(|| a.cmp(&b)));
+
+                    // Backward recurrence: s[n-1] = u[n-1]/n, then
+                    // s[p] = s[p+1] + (u[p] - u[p+1]) * min(K,p+1)/((p+1)*K).
+                    let last_u = order[n - 1];
+                    s_buf[n - 1] = eval_utility(kernel, train_targets[last_u], q_y) / (n as f64);
+
+                    for pos in (0..n - 1).rev() {
+                        let u_curr = eval_utility(kernel, train_targets[order[pos]], q_y);
+                        let u_next = eval_utility(kernel, train_targets[order[pos + 1]], q_y);
+                        s_buf[pos] = s_buf[pos + 1] + (u_curr - u_next) * ratios[pos];
+                    }
+
+                    // Scatter φ back to original row indices.
+                    for pos in 0..n {
+                        local_phi[order[pos]] += s_buf[pos];
+                    }
+
+                    // Return an owned copy so Rayon can reduce across threads.
+                    local_phi.clone()
+                },
+            )
+            .reduce(
+                || vec![0.0f64; n],
+                |mut acc, part| {
+                    for (a, b) in acc.iter_mut().zip(part.iter()) {
+                        *a += *b;
+                    }
+                    acc
+                },
+            );
+
+        for (i, v) in batch_phi.iter().enumerate() {
+            phi_sum[i] += v;
+        }
+
+
+        }        // ---- 3. Full coalition value ν(D) per query ----
         if sybil_epsilon.is_none() {
             let kk = k.min(n);
-            for qi in 0..(stop - start) {
-                let yq = y_batch[qi];
+            for qi in 0..b_len {
+                let q_dists = &dists[qi * n..(qi + 1) * n];
+                let yq = q_targets[start + qi];
+                // Top-K by utility (distance order == utility order for discrete).
+                let mut tmp_order: Vec<usize> = (0..n).collect();
+                tmp_order.sort_unstable_by(|&a, &b| {
+                    q_dists[a]
+                        .total_cmp(&q_dists[b])
+                        .then_with(|| a.cmp(&b))
+                });
                 let mut cnt: f64 = 0.0;
                 for ni in 0..kk {
-                    let train_idx = order[[ni, qi]];
-                    cnt += eval_utility(kernel, train_targets[train_idx], yq);
+                    cnt += eval_utility(kernel, train_targets[tmp_order[ni]], yq);
                 }
                 full_total += cnt / kk as f64;
             }
-        }
+        } else if let Some(eps) = sybil_epsilon && eps > 0.0 {
+            for qi in 0..b_len {
+                let q_dists = &dists[qi * n..(qi + 1) * n];
+                let yq = q_targets[start + qi];
 
-        let n_f64 = n as f64;
-        // base = indicators[-1] / n   (shape: batch)
-        let mut base = Array1::<f64>::zeros(stop - start);
-        for qi in 0..(stop - start) {
-            base[qi] = indicators[[n - 1, qi]] / n_f64;
-        }
-
-        // difference = indicators[:-1] - indicators[1:]   (shape: n-1, batch)
-        let mut difference = indicators.slice(ndarray::s![0..n - 1, ..]).to_owned()
-            - indicators.slice(ndarray::s![1..n, ..]).to_owned();
-
-        // difference *= ratios[:, None]
-        for (pi, &r) in ratios.iter().enumerate() {
-            for qi in 0..(stop - start) {
-                difference[[pi, qi]] *= r;
-            }
-        }
-
-        // values = reverse_cumsum(difference, axis=0) then add base
-        let mut values = Array2::<f64>::zeros((n - 1, stop - start));
-        for qi in 0..(stop - start) {
-            let mut acc = 0.0f64;
-            for pi in (0..n - 1).rev() {
-                acc += difference[[pi, qi]];
-                values[[pi, qi]] = acc;
-            }
-        }
-        // values += base
-        for qi in 0..(stop - start) {
-            for pi in 0..n - 1 {
-                values[[pi, qi]] += base[qi];
-            }
-        }
-
-        // stack = empty (n, batch); stack[-1] = base; stack[:-1] = values
-        let mut stack = Array2::<f64>::zeros((n, stop - start));
-        for qi in 0..(stop - start) {
-            stack[[n - 1, qi]] = base[qi];
-            for pi in 0..n - 1 {
-                stack[[pi, qi]] = values[[pi, qi]];
-            }
-        }
-
-        // Sybil-cluster handling: first-seen deduplication, then the exact
-        // 1-D recurrence over unique rows only. Clones receive 0.0 and are
-        // excluded from the K-neighborhood entirely.
-        if let Some(eps) = sybil_epsilon {
-            if eps > 0.0 {
-                for qi in 0..(stop - start) {
-                    // Build the filtered neighbour order: unique rows only,
-                    // in distance-closest-first order for this query column.
-                    let mut unique_order: Vec<usize> = Vec::with_capacity(n);
-                    let mut unique_utils: Vec<f64> = Vec::with_capacity(n);
-                    for ni in 0..n {
-                        let row_idx = order[[ni, qi]];
-                        if is_unique[row_idx] {
-                            unique_order.push(row_idx);
-                            unique_utils.push(indicators[[ni, qi]]);
-                        }
+                // Build filtered neighbour order: unique rows only,
+                // in distance-closest-first order for this query.
+                let mut unique_order: Vec<usize> = Vec::with_capacity(n);
+                let mut unique_utils: Vec<f64> = Vec::with_capacity(n);
+                let mut tmp_order: Vec<usize> = (0..n).collect();
+                tmp_order.sort_unstable_by(|&a, &b| {
+                    q_dists[a]
+                        .total_cmp(&q_dists[b])
+                        .then_with(|| a.cmp(&b))
+                });
+                for &row_idx in tmp_order.iter() {
+                    if is_unique[row_idx] {
+                        unique_order.push(row_idx);
+                        unique_utils.push(eval_utility(
+                            kernel,
+                            train_targets[row_idx],
+                            yq,
+                        ));
                     }
-                    sybil_recurrence_unique(
-                        &unique_order, &unique_utils, k,
-                        &mut phi_sum, &mut full_total,
-                    );
                 }
-            }
-        } else {
-            // phi_sum += bincount(order32.reshape(-1), weights=stack.reshape(-1), minlength=n)
-            for qi in 0..(stop - start) {
-                for ni in 0..n {
-                    let train_idx = order32[ni * (stop - start) + qi] as usize;
-                    phi_sum[train_idx] += stack[[ni, qi]];
-                }
+                sybil_recurrence_unique(
+                    &unique_order,
+                    &unique_utils,
+                    k,
+                    &mut phi_sum,
+                    &mut full_total,
+                );
             }
         }
     }
 
-    let mf = m as f64;
-    let phi: Vec<f64> = phi_sum.iter().map(|v| v / mf).collect();
-    let nu_full = full_total / mf;
+    let phi: Vec<f64> = phi_sum.iter().map(|v| v / m as f64).collect();
+    let nu_full = full_total / m as f64;
+    eprintln!("DEBUG FINAL phi: {:?}", phi);
+    eprintln!("DEBUG FINAL nu_full: {}", nu_full);
 
     Ok(KNNShapleyResult {
         phi,

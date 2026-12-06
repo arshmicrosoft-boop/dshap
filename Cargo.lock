@@ -336,6 +336,7 @@ dependencies = [
  "blake3",
  "criterion",
  "hex",
+ "matrixmultiply",
  "memmap2",
  "ndarray",
  "proptest",
