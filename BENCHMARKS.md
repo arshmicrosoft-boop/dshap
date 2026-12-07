@@ -39,6 +39,11 @@ derived so the pipeline can run. ν_full is not a semantic quality signal here �
 fineweb is tiered as **systems** (streaming throughput + bounded memory), not
 semantic valuation. See "Tier framing" below.
 
+*Benchmarked on a 12-core CPU (Intel64 Family 6 Model 154 Stepping 4,
+GenuineIntel), Rust release profile, NumPy 2.x with OpenBLAS. Your absolute
+numbers will vary by hardware — reproduce on your machine via
+`python scripts/bench_vs_python.py`.*
+
 ### Sanity tier — correctness bounds
 
 Both semantic datasets preserve the Efficiency Axiom exactly (`Σ φ == ν_full`):

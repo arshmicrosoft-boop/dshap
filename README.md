@@ -22,6 +22,11 @@ All benchmarks compare `dshap-core` (Rust with `dgemm` cache-blocked distance ma
 | **Peak Ingestion Memory** | `1M → 4M rows` | `O(N)` *(>720 MB)* | **`O(log N)` *(~68 MB flat)*** | **10.5× lower RAM** | [`crates/dshap-core/src/provenance/stream.rs`](crates/dshap-core/src/provenance/stream.rs) |
 | **HF Streaming Pipeline** | `200,000 rows (~3.3 GB)` | — | **`209.8 MiB/s`** | **Zero-PyTorch 64D JL** | [`scripts/verify_hf_pipeline.py`](scripts/verify_hf_pipeline.py) |
 
+*Benchmarked on a 12-core CPU (Intel64 Family 6 Model 154 Stepping 4,
+GenuineIntel), Rust release profile, NumPy 2.x with OpenBLAS. Your absolute
+numbers will vary by hardware — reproduce on your machine via
+`python scripts/bench_vs_python.py`.*
+
 ### Automated Verification Matrix (334 Passing Tests)
 
 | Layer | Test Suite | Coverage & Invariants Verified | Command |
