@@ -1,223 +1,212 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
-import "@openzeppelin/contracts/access/Ownable.sol";
-import "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "./VerifiableDataEscrow.sol";
+import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 
 /**
  * @title DatasetRegistry
- * @dev On-chain registry for dataset provenance commitments.
+ * @notice Append-only registry of dataset roots with a bonded, time-boxed
+ *         challenge window.
  *
- * Each registered dataset has:
- *   - A Merkle root committed by the Rust ingestion engine
- *   - An owner who can submit/update the root
- *   - A timestamp of last update
- *   - An optional challenge/dispute window during which poisoned-data claims can be raised
+ * @dev Lifecycle of a registration:
  *
- * The registry supports multiple datasets and integrates with VerifiableDataEscrow
- * for Shapley-proportional payouts.
+ *    registerDataset{value: bond}(root, challengeDuration)
+ *        -> state: registered, NOT finalized. Claims are blocked.
+ *    [challenge window elapses with no invalidation]
+ *    finalizeDataset(datasetId)
+ *        -> state: finalized. Bond refunded to the submitter. Claims allowed.
+ *    invalidateDataset(datasetId, recipient)          (owner only)
+ *        -> state: invalidated. Bond forfeited. Claims blocked permanently.
  *
- * Merkle leaf format (keccak256, Solidity-compatible):
- *   leaf = keccak256(abi.encode(contributor, datasetId, shapleyBps))
+ *   A root is payable **only** when `finalized && !invalidated`. Anything else
+ *   returns false from `isValidDataset`, which is what the escrow gates on.
+ *
+ * ## What this contract does and does not do
+ *
+ * - It does collect a bonded challenge deposit (`minChallengeBond`) and does
+ *   enforce a minimum dispute window (`minChallengeDuration`). The bond is
+ *   refunded on finalization and forfeited on invalidation, so a spammer pays a
+ *   real cost per abandoned registration.
+ * - Adjudication is **centralized**: `invalidateDataset` is `onlyOwner`. This
+ *   contract is *not* a decentralized dispute court and the docs must not imply
+ *   that it is. It is a timelock + skin-in-the-game gate that makes the cheap
+ *   attacks (register-and-run, front-run a settlement) uneconomic and leaves
+ *   the expensive attack (a malicious owner) visible and attributable.
+ * - Roots are immutable per registration. There is no `updateRoot`: a mutable
+ *   root would let one key silently change what an already-funded escrow pays
+ *   out against. A corrected dataset must be registered as a new record.
  */
-contract DatasetRegistry is Ownable {
-    constructor() Ownable(msg.sender) {}
-
-    struct Dataset {
-        bytes32 merkleRoot;
-        address owner;
-        uint256 updatedAt;
-        bool challenged;
-        bool invalidated;
+contract DatasetRegistry is Ownable, ReentrancyGuard {
+    struct DatasetRecord {
+        bytes32 root;
+        address submitter;
+        uint256 registeredAt;
         uint256 challengeDeadline;
+        uint256 bondAmount;
+        bool invalidated;
+        bool finalized;
     }
 
-    mapping(bytes32 => Dataset) public datasets;
-    mapping(address => bool) public isSubmitter;
+    /// @notice Minimum challenge window a submitter must offer. Immutable.
+    uint256 public immutable minChallengeDuration;
+    /// @notice Minimum ETH bond required to register. Immutable.
+    uint256 public immutable minChallengeBond;
+
+    mapping(bytes32 => DatasetRecord) public datasets;
+
+    /// @dev Blocks re-registering the exact same (root, submitter) pair. Without
+    ///      this a submitter could register a root, wait out the window, take
+    ///      the bond refund, and repeat forever at gas cost only — unbounded
+    ///      registry growth and an unbounded pile of "valid" ids for one root.
+    mapping(bytes32 => mapping(address => bool)) private _rootSeenForSubmitter;
 
     event DatasetRegistered(
         bytes32 indexed datasetId,
-        bytes32 merkleRoot,
-        address indexed owner,
-        uint256 timestamp
+        bytes32 indexed root,
+        address indexed submitter,
+        uint256 challengeDeadline,
+        uint256 bondAmount
     );
-    event RootUpdated(
+    event DatasetFinalized(bytes32 indexed datasetId, address indexed finalizer);
+    event DatasetInvalidated(
         bytes32 indexed datasetId,
-        bytes32 oldRoot,
-        bytes32 newRoot,
-        uint256 timestamp
+        address indexed resolver,
+        address indexed bondRecipient
     );
-    event ChallengeOpened(
-        bytes32 indexed datasetId,
-        address indexed challenger,
-        uint256 deadline
-    );
-    event ChallengeResolved(bytes32 indexed datasetId, bool upheld);
+    event BondRefunded(bytes32 indexed datasetId, address indexed submitter, uint256 amount);
+    event BondForfeited(bytes32 indexed datasetId, address indexed recipient, uint256 amount);
+
+    error InvalidRoot();
+    error ChallengeDurationTooShort();
+    error InsufficientBond();
+    error DatasetAlreadyExists();
+    error DatasetNotFound();
+    error ChallengeWindowActive();
+    error AlreadyFinalized();
+    error AlreadyInvalidated();
+    error TransferFailed();
+    error ZeroAddress();
+
+    constructor(
+        uint256 _minChallengeDuration,
+        uint256 _minChallengeBond,
+        address initialOwner
+    ) Ownable(initialOwner) {
+        if (initialOwner == address(0)) revert ZeroAddress();
+        minChallengeDuration = _minChallengeDuration;
+        minChallengeBond = _minChallengeBond;
+    }
 
     /**
-     * @dev Register a new dataset with an initial Merkle root.
-     * Only the contract owner can register datasets (gatekeeping).
+     * @notice Register a dataset root, posting `msg.value` as a challenge bond.
+     * @param root               Keccak payout root produced by the Rust bridge.
+     * @param challengeDuration  Seconds the root must survive before it can be
+     *                           finalized. Must be >= `minChallengeDuration`.
+     * @return datasetId         Identifier to pass to `VerifiableDataEscrow`.
+     *
+     * @dev `datasetId` binds (root, submitter, timestamp), so two parties
+     *      claiming the same root get distinct ids and neither can squat the
+     *      other's settlement. The escrow also pins `root`, so an unrelated
+     *      registration of the same bytes cannot redirect this escrow's funds.
      */
     function registerDataset(
-        bytes32 datasetId,
-        bytes32 merkleRoot,
-        address datasetOwner
-    ) external onlyOwner {
-        require(
-            datasets[datasetId].owner == address(0),
-            "dataset already registered"
-        );
-        datasets[datasetId] = Dataset({
-            merkleRoot: merkleRoot,
-            owner: datasetOwner,
-            updatedAt: block.timestamp,
-            challenged: false,
+        bytes32 root,
+        uint256 challengeDuration
+    ) external payable nonReentrant returns (bytes32 datasetId) {
+        if (root == bytes32(0)) revert InvalidRoot();
+        if (challengeDuration < minChallengeDuration) revert ChallengeDurationTooShort();
+        if (msg.value < minChallengeBond) revert InsufficientBond();
+        if (_rootSeenForSubmitter[root][msg.sender]) revert DatasetAlreadyExists();
+
+        datasetId = keccak256(abi.encodePacked(root, msg.sender, block.timestamp));
+        if (datasets[datasetId].registeredAt != 0) revert DatasetAlreadyExists();
+
+        uint256 deadline = block.timestamp + challengeDuration;
+
+        datasets[datasetId] = DatasetRecord({
+            root: root,
+            submitter: msg.sender,
+            registeredAt: block.timestamp,
+            challengeDeadline: deadline,
+            bondAmount: msg.value,
             invalidated: false,
-            challengeDeadline: 0
+            finalized: false
         });
-        isSubmitter[datasetOwner] = true;
-        emit DatasetRegistered(datasetId, merkleRoot, datasetOwner, block.timestamp);
+        _rootSeenForSubmitter[root][msg.sender] = true;
+
+        emit DatasetRegistered(datasetId, root, msg.sender, deadline, msg.value);
     }
 
     /**
-     * @dev Update the Merkle root for a dataset.
-     * Callable by the dataset owner or an approved submitter.
-     * Resets the challenge window.
+     * @notice Finalize a registration once its challenge window has elapsed
+     *         without an upheld dispute. Refunds the bond. Callable by anyone:
+     *         finalization is a public good, not a privilege, so a settlement
+     *         never depends on the submitter being online.
      */
-    function updateRoot(
-        bytes32 datasetId,
-        bytes32 newRoot,
-        uint256 challengeWindowSeconds
-    ) external {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.owner != address(0), "dataset not registered");
-        require(
-            msg.sender == ds.owner || isSubmitter[msg.sender],
-            "not authorized"
-        );
+    function finalizeDataset(bytes32 datasetId) external nonReentrant {
+        DatasetRecord storage record = datasets[datasetId];
+        if (record.registeredAt == 0) revert DatasetNotFound();
+        if (record.invalidated) revert AlreadyInvalidated();
+        if (record.finalized) revert AlreadyFinalized();
+        if (block.timestamp < record.challengeDeadline) revert ChallengeWindowActive();
 
-        bytes32 oldRoot = ds.merkleRoot;
-        ds.merkleRoot = newRoot;
-        ds.updatedAt = block.timestamp;
-        ds.challenged = false;
-        // A fresh root submission clears any prior invalidation; a root whose
-        // challenge was upheld stays invalidated until re-submitted here.
-        ds.invalidated = false;
-        ds.challengeDeadline =
-            challengeWindowSeconds > 0
-                ? block.timestamp + challengeWindowSeconds
-                : 0;
+        record.finalized = true;
+        emit DatasetFinalized(datasetId, msg.sender);
 
-        emit RootUpdated(datasetId, oldRoot, newRoot, block.timestamp);
-    }
-
-    /**
-     * @dev Open a challenge against a dataset's committed root.
-     * Callable by anyone during the challenge window.
-     * If upheld, the dataset root is marked challenged and must be re-submitted.
-     */
-    function challengeRoot(bytes32 datasetId) external {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.owner != address(0), "dataset not registered");
-        require(
-            block.timestamp <= ds.challengeDeadline,
-            "challenge window closed"
-        );
-        require(!ds.challenged, "already challenged");
-
-        ds.challenged = true;
-        emit ChallengeOpened(datasetId, msg.sender, ds.challengeDeadline);
-    }
-
-    /**
-     * @dev Resolve a challenge (callable by owner or governance).
-     * If upheld, the root remains challenged; if rejected, the challenge is cleared.
-     */
-    function resolveChallenge(bytes32 datasetId, bool upheld) external onlyOwner {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.challenged, "not challenged");
-        ds.challenged = false;
-        // An upheld challenge permanently invalidates the root; a rejected
-        // challenge clears the invalidated flag so claims can proceed.
-        if (upheld) {
-            ds.invalidated = true;
-        } else {
-            ds.invalidated = false;
+        // CEI: state is already final before the external call.
+        uint256 bond = record.bondAmount;
+        if (bond != 0) {
+            record.bondAmount = 0;
+            address submitter = record.submitter;
+            (bool ok, ) = payable(submitter).call{value: bond}("");
+            if (!ok) revert TransferFailed();
+            emit BondRefunded(datasetId, submitter, bond);
         }
-        ds.challengeDeadline = 0;
-        emit ChallengeResolved(datasetId, upheld);
     }
 
     /**
-     * @dev Verify a Merkle inclusion proof against the dataset's committed root.
-     * Returns true if the proof is valid.
+     * @notice Invalidate a fraudulent registration and forfeit its bond.
+     * @dev Owner-only adjudication. Also works on an already-finalized record:
+     *      fraud discovered after payout must be able to stop further claims.
+     *      `bondRecipient == address(0)` sends the forfeited bond to `owner()`.
      */
-    function verifyProof(
+    function invalidateDataset(
         bytes32 datasetId,
-        bytes32[] calldata proof,
-        bytes32 leaf
-    ) external view returns (bool) {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.owner != address(0), "dataset not registered");
-        return MerkleProof.verify(proof, ds.merkleRoot, leaf);
+        address bondRecipient
+    ) external onlyOwner nonReentrant {
+        DatasetRecord storage record = datasets[datasetId];
+        if (record.registeredAt == 0) revert DatasetNotFound();
+        if (record.invalidated) revert AlreadyInvalidated();
+
+        record.invalidated = true;
+
+        address recipient = bondRecipient == address(0) ? owner() : bondRecipient;
+        emit DatasetInvalidated(datasetId, msg.sender, recipient);
+
+        uint256 bond = record.bondAmount;
+        if (bond != 0) {
+            record.bondAmount = 0;
+            (bool ok, ) = payable(recipient).call{value: bond}("");
+            if (!ok) revert TransferFailed();
+            emit BondForfeited(datasetId, recipient, bond);
+        }
     }
 
     /**
-     * @dev Get the committed Merkle root for a dataset.
+     * @notice Gate used by `VerifiableDataEscrow.claim`.
+     * @return True iff the record exists, is finalized, is not invalidated, and
+     *         its committed root matches `expectedRoot`.
      */
-    function getRoot(bytes32 datasetId) external view returns (bytes32) {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.owner != address(0), "dataset not registered");
-        return ds.merkleRoot;
-    }
-
-    /** 
-     * @dev Check if a dataset is currently challenged.
-     */
-    function isChallenged(bytes32 datasetId) external view returns (bool) {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.owner != address(0), "dataset not registered");
-        return ds.challenged;
-    }
-
-    /**
-     * @dev Check whether a dataset's committed root is finalized and safe for
-     * claims. A root is finalized when it is not under an active challenge, or
-     * when it was challenged but the challenge was rejected. A root whose
-     * challenge was upheld is invalidated and must not be paid against.
-     * @param datasetId   Dataset identifier
-     * @param merkleRoot  The Merkle root the escrow was constructed with
-     * @return            True if claims against this root are permitted
-     */
-    function isRootFinalized(
+    function isValidDataset(
         bytes32 datasetId,
-        bytes32 merkleRoot
-    ) external view returns (bool) {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.owner != address(0), "dataset not registered");
-        return ds.merkleRoot == merkleRoot
-            && (!ds.challenged || !ds.invalidated);
-    }
-
-    /**
-     * @dev Add an approved root submitter for a dataset (owner only).
-     */
-    function addSubmitter(bytes32 datasetId, address submitter) external onlyOwner {
-        Dataset storage ds = datasets[datasetId];
-        require(ds.owner != address(0), "dataset not registered");
-        isSubmitter[submitter] = true;
-    }
-
-    /**
-     * @dev Compute the expected leaf hash (off-chain helper).
-     */
-    function computeLeaf(
-        address contributor,
-        bytes32 datasetIdParam,
-        uint256 shapleyBps
-    ) public pure returns (bytes32) {
-        return keccak256(abi.encode(contributor, datasetIdParam, shapleyBps));
+        bytes32 expectedRoot
+    ) public view returns (bool) {
+        DatasetRecord storage record = datasets[datasetId];
+        return
+            record.registeredAt != 0 &&
+            record.finalized &&
+            !record.invalidated &&
+            record.root == expectedRoot;
     }
 }

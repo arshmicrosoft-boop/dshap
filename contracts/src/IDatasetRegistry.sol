@@ -1,26 +1,29 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
 /**
  * @title IDatasetRegistry
- * @dev Minimal interface for the dataset provenance registry.
- *
- * VerifiableDataEscrow depends only on this interface (not the full
- * DatasetRegistry contract) to avoid a circular import, since
- * DatasetRegistry.sol itself imports VerifiableDataEscrow.sol.
+ * @notice Minimal interface the escrow depends on, so `VerifiableDataEscrow`
+ *         does not have to import the concrete `DatasetRegistry` (which would
+ *         create an import cycle).
  */
 interface IDatasetRegistry {
     /**
-     * @dev Check whether a dataset's committed root is finalized and safe for
-     * claims. A root is finalized when it is not under an active challenge, or
-     * when it was challenged but the challenge was rejected. A root whose
-     * challenge was upheld is invalidated and must not be paid against.
-     * @param datasetId   Dataset identifier
-     * @param merkleRoot  The Merkle root the escrow was constructed with
-     * @return            True if claims against this root are permitted
+     * @notice True only when `datasetId` is a registered, **finalized** and
+     *         **not invalidated** dataset whose committed root equals
+     *         `expectedRoot`.
+     *
+     * @dev Deliberately non-reverting. An unknown dataset returns `false`
+     *      rather than raising, so a bad `datasetId` on an escrow surfaces as
+     *      `InvalidDataset()` at the claim site instead of an opaque
+     *      `"dataset not registered"` revert from three frames down.
+     *
+     *      Finalization matters: a root that is still inside its challenge
+     *      window is *not* payable. Without that check an escrow could pay out
+     *      against a root that is later invalidated for fraud.
      */
-    function isRootFinalized(
+    function isValidDataset(
         bytes32 datasetId,
-        bytes32 merkleRoot
+        bytes32 expectedRoot
     ) external view returns (bool);
 }

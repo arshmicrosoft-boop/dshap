@@ -1,161 +1,111 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {VerifiableDataEscrow} from "./VerifiableDataEscrow.sol";
+import {IUltraVerifier} from "./IUltraVerifier.sol";
 
 /**
  * @title ZkVerifiableDataEscrow
- * @dev Zero-knowledge anonymous claim escrow for dshap Shapley payouts.
+ * @notice A `VerifiableDataEscrow` whose claims stay locked until an on-chain
+ *         proof attests that `payoutRoot` really was derived from
+ *         `datasetRoot`.
  *
- * Contributors prove membership in the committed Merkle tree without revealing
- * which dataset row or leaf they contributed. Uses a deterministic nullifier
- * (Poseidon(secret, datasetId)) to prevent double-claiming anonymously. The
- * recipient is committed INSIDE the leaf commitment
- * (Poseidon(secret, datasetId, shapleyBps, recipient)), so a proof cannot be
- * replayed to redirect payout to a different address.
+ * @dev The parent escrow trusts the operator to publish a payout tree that
+ *      matches the committed dataset. That trust is acceptable when the
+ *      depositor is the party at risk, but not when a third party funds the
+ *      escrow and the operator runs the valuation. This subclass removes the
+ *      operator from the trust path for the *derivation* step: the verifier
+ *      checks `[datasetRoot, payoutRoot]` and claims open only if it passes.
  *
- * Recipient binding trades claim-time flexibility for MEV safety: the payout
- * address is fixed when the coordinator commits leaves, which is the standard
- * deposit-address model.
+ * ## Honest scope of the guarantee
  *
- * Requires a deployed UltraPLONK / Groth16 verifier contract for the Noir
- * circuit defined in zk/src/main.nr.
- *
- * Public input layout (5 x bytes32):
- *   [0] datasetMerkleRoot
- *   [1] datasetId
- *   [2] nullifierHash
- *   [3] recipient (left-padded to bytes32)
- *   [4] shapleyBps (left-padded to bytes32)
+ * 1. **There is no circuit for this layout in this repository.** `zk/src/main.nr`
+ *    implements the 5-input anonymous-claim circuit (see
+ *    `AnonymousClaimEscrow`), not a 2-input `[datasetRoot, payoutRoot]`
+ *    derivation proof. Wiring this contract up therefore requires writing and
+ *    auditing that circuit. Until then this is an integration point plus a
+ *    tested gate, not a working ZK settlement system. Tests use a mock
+ *    verifier.
+ * 2. The verifier is trusted. A malicious verifier that returns true always
+ *    reduces this contract to the parent escrow.
+ * 3. The public inputs do not include `address(this)` or `totalBudget`, so one
+ *    valid proof can be replayed into any other escrow constructed with the
+ *    same `(datasetRoot, payoutRoot)` pair. That is harmless for the payout
+ *    tree itself (the same tree pays the same shares from a different budget)
+ *    but it means the proof does not bind the funding. Adding
+ *    `address(this)`/`totalBudget` to the public inputs is the fix, and it
+ *    requires the circuit change in (1).
  */
-contract ZkVerifiableDataEscrow {
+contract ZkVerifiableDataEscrow is VerifiableDataEscrow {
     IUltraVerifier public immutable verifier;
-    IERC20 public immutable rewardToken;
-    bytes32 public immutable datasetMerkleRoot;
-    bytes32 public immutable datasetId;
-    uint256 public immutable totalPool;
-    uint256 public constant TOTAL_SHAPLEY_BPS = 10_000;
 
-    /// Maps nullifierHash => already claimed (prevents double-spend anonymously)
-    mapping(bytes32 => bool) public nullifierSpent;
+    /// @notice True once a valid derivation proof has been accepted.
+    bool public zkProofVerified;
 
-    event AnonymousRewardClaimed(
-        bytes32 indexed nullifierHash,
-        address indexed recipient,
-        uint256 payout,
-        uint256 shapleyBps
-    );
+    event ZkProofVerified(bytes32 indexed datasetRoot, bytes32 indexed payoutRoot);
 
-    /**
-     * @dev Construct the ZK escrow.
-     * @param _verifier    Address of the deployed Noir circuit verifier
-     * @param _rewardToken ERC-20 reward token address
-     * @param _merkleRoot  Committed dataset Merkle root (from dshap Rust engine)
-     * @param _datasetId   Dataset identifier (bytes32)
-     * @param _totalPool   Total tokens to distribute (smallest unit, e.g. wei)
-     */
+    error ZkProofNotVerified();
+    error InvalidZkProof();
+    error AlreadyZkVerified();
+
     constructor(
-        address _verifier,
-        address _rewardToken,
-        bytes32 _merkleRoot,
+        address _registry,
         bytes32 _datasetId,
-        uint256 _totalPool
-    ) {
-        require(_verifier != address(0), "verifier cannot be zero");
-        require(_rewardToken != address(0), "token cannot be zero");
-        require(_totalPool > 0, "pool must be positive");
+        bytes32 _datasetRoot,
+        bytes32 _payoutRoot,
+        address _payoutToken,
+        uint256 _totalBudget,
+        uint256 _expiryTimestamp,
+        uint256 _gracePeriod,
+        address _depositor,
+        address _verifier
+    )
+        VerifiableDataEscrow(
+            _registry,
+            _datasetId,
+            _datasetRoot,
+            _payoutRoot,
+            _payoutToken,
+            _totalBudget,
+            _expiryTimestamp,
+            _gracePeriod,
+            _depositor
+        )
+    {
+        if (_verifier == address(0)) revert ZeroAddress();
         verifier = IUltraVerifier(_verifier);
-        rewardToken = IERC20(_rewardToken);
-        datasetMerkleRoot = _merkleRoot;
-        datasetId = _datasetId;
-        totalPool = _totalPool;
     }
 
     /**
-     * @dev Claim a Shapley reward anonymously using a ZK proof.
-     *
-     * The proof attests to knowledge of a secret whose leaf commitment is inside
-     * datasetMerkleRoot, without revealing which leaf. The nullifier prevents
-     * double-claiming; the recipient binding prevents MEV front-running.
-     *
-     * @param zkProof      Encoded ZK proof (Groth16 / UltraPLONK calldata)
-     * @param nullifierHash Poseidon(contributor_secret, datasetId)
-     * @param recipient     Address that receives the payout
-     * @param shapleyBps    Contributor's Shapley value in basis points
+     * @notice Verify the proof binding `datasetRoot` to `payoutRoot`.
+     * @dev Callable by anyone and only once. The external verifier call is
+     *      behind `nonReentrant` because it is attacker-controlled code.
      */
-    function claimAnonymous(
-        bytes calldata zkProof,
-        bytes32 nullifierHash,
-        address recipient,
-        uint256 shapleyBps
-    ) external {
-        require(
-            !nullifierSpent[nullifierHash],
-            "nullifier already spent"
-        );
-        require(
-            shapleyBps > 0 && shapleyBps <= TOTAL_SHAPLEY_BPS,
-            "invalid shapley bps"
-        );
-        require(recipient != address(0), "recipient cannot be zero");
+    function verifyShapleyProof(bytes calldata proof) external nonReentrant {
+        if (zkProofVerified) revert AlreadyZkVerified();
 
-        // Build public inputs matching Noir circuit signature (5 x bytes32)
-        bytes32[] memory publicInputs = new bytes32[](5);
-        publicInputs[0] = datasetMerkleRoot;
-        publicInputs[1] = datasetId;
-        publicInputs[2] = nullifierHash;
-        publicInputs[3] = bytes32(uint256(uint160(recipient)));
-        publicInputs[4] = bytes32(shapleyBps);
+        bytes32[] memory publicInputs = new bytes32[](2);
+        publicInputs[0] = datasetRoot;
+        publicInputs[1] = payoutRoot;
 
-        require(verifier.verify(zkProof, publicInputs), "invalid ZK proof");
+        if (!verifier.verify(proof, publicInputs)) revert InvalidZkProof();
 
-        nullifierSpent[nullifierHash] = true;
-
-        // Hamilton apportionment: payout = totalPool × shapleyBps / 10000
-        uint256 payout = (totalPool * shapleyBps) / TOTAL_SHAPLEY_BPS;
-        require(payout > 0, "payout is zero");
-
-        require(
-            rewardToken.transfer(recipient, payout),
-            "token transfer failed"
-        );
-
-        emit AnonymousRewardClaimed(nullifierHash, recipient, payout, shapleyBps);
+        zkProofVerified = true;
+        emit ZkProofVerified(datasetRoot, payoutRoot);
     }
 
     /**
-     * @dev Deposit reward tokens into escrow (callable by dataset owner).
+     * @notice Claim, but only after `verifyShapleyProof` has succeeded.
+     * @dev No `nonReentrant` here on purpose: the modifier lives on
+     *      `super.claim`, and OZ's guard reverts on nested entry.
      */
-    function deposit(uint256 amount) external {
-        require(amount > 0, "amount must be positive");
-        require(
-            rewardToken.transferFrom(msg.sender, address(this), amount),
-            "token transfer failed"
-        );
+    function claim(
+        uint256 index,
+        address account,
+        uint256 bps,
+        bytes32[] calldata proof
+    ) public override {
+        if (!zkProofVerified) revert ZkProofNotVerified();
+        super.claim(index, account, bps, proof);
     }
-
-    /**
-     * @dev Compute the expected nullifier hash (off-chain helper).
-     * This must match Poseidon(contributor_secret, datasetId) computed client-side.
-     */
-    function computeNullifier(
-        bytes32 contributorSecretHash,
-        bytes32 datasetIdParam
-    ) public pure returns (bytes32) {
-        // Note: Solidity does not have Poseidon natively. This is a placeholder;
-        // the actual nullifier must be computed client-side (e.g., in Noir/Python)
-        // and passed as public input. Solidity cannot verify Poseidon cheaply.
-        return keccak256(abi.encodePacked(contributorSecretHash, datasetIdParam));
-    }
-}
-
-/**
- * @title IUltraVerifier
- * @dev Interface for the Noir circuit verifier (Groth16 or UltraPLONK).
- */
-interface IUltraVerifier {
-    function verify(bytes calldata _proof, bytes32[] calldata _publicInputs)
-        external
-        view
-        returns (bool);
 }

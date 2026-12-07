@@ -621,11 +621,25 @@ fn build_escrow_plan_py(
     dataset_id: &str,
     token: &str,
     total_pool: u128,
+    registry: &str,
+    expiry_timestamp: u128,
+    grace_period: u128,
+    depositor: &str,
 ) -> PyResult<String> {
     let vpath = std::path::Path::new(values_path);
     let mpath = std::path::Path::new(manifest_path);
-    let plan = provenance::build_escrow_plan(vpath, mpath, dataset_id, token, total_pool)
-        .map_err(core_err_to_py)?;
+    let plan = provenance::build_escrow_plan(
+        vpath,
+        mpath,
+        dataset_id,
+        token,
+        total_pool,
+        registry,
+        expiry_timestamp,
+        grace_period,
+        depositor,
+    )
+    .map_err(core_err_to_py)?;
     serde_json::to_string(&plan).map_err(|e| core_err_to_py(DshapCoreError::Serialization(e)))
 }
 

@@ -50,6 +50,9 @@ tmp_check*
 .hf-cache/
 benchmarks/hf_runs/
 
+# test scratch directories (random names from test temp paths)
+tmp*/
+
 # foundry artifacts and dependencies (fetched, not vendored)
 contracts/lib/
 contracts/out/

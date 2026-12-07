@@ -323,13 +323,16 @@ fn keccak_merkle_root_from_bytes(leaves: &[[u8; 32]]) -> [u8; 32] {
     }
 }
 
-/// keccak256 internal node hash: keccak256(0x01 || left || right).
+/// keccak256 internal node hash: keccak256(left || right), with the pair sorted
+/// so that `keccak256_node(a, b) == keccak256_node(b, a)`. This matches
+/// OpenZeppelin's `MerkleProof._hashPair` (and the test helper `OzMerkle`),
+/// which hash `keccak256(abi.encodePacked(a, b))` — no `0x01` domain prefix.
 fn keccak256_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     use sha3::{Digest, Keccak256};
+    let (a, b) = if left <= right { (left, right) } else { (right, left) };
     let mut hasher = Keccak256::new();
-    hasher.update([0x01]);
-    hasher.update(left);
-    hasher.update(right);
+    hasher.update(a);
+    hasher.update(b);
     hasher.finalize().into()
 }
 

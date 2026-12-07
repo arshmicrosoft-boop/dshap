@@ -1,184 +1,229 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 pragma solidity ^0.8.20;
 
-import "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
-import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import "./IDatasetRegistry.sol";
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
+import {BitMaps} from "@openzeppelin/contracts/utils/structs/BitMaps.sol";
+import {IDatasetRegistry} from "./IDatasetRegistry.sol";
 
 /**
  * @title VerifiableDataEscrow
- * @dev On-chain settlement for Data Shapley payouts.
+ * @notice Distributes one ERC-20 budget according to off-chain KNN-Shapley
+ *         basis points, proven by Merkle inclusion.
  *
- * The Rust engine computes Shapley values off-chain and commits a Merkle root
- * where each leaf is:
- *   leaf = keccak256(abi.encode(contributor, datasetId, cumulativeShapleyBps))
+ * ## Leaf format
  *
- * Contributors claim rewards by presenting a Merkle inclusion proof. The
- * contract verifies the proof against the committed root and pays out
- * proportionally from the escrowed token pool.
+ *   inner = abi.encode(uint256 index, address account, uint256 bps)   // 96 bytes
+ *   leaf  = keccak256(bytes.concat(keccak256(inner)))                 // 32 bytes
  *
- * Claims are gated by the DatasetRegistry dispute window: a root whose
- * challenge was upheld is invalidated and cannot be paid against. A claim
- * deadline bounds the withdrawal window; unclaimed tokens may be swept by the
- * owner after it closes, up to the true excess over reserved claim funds.
+ * The inner hash is what makes this a "double-hashed" leaf: without it a
+ * 64-byte concatenation of two child nodes could be reinterpreted as a leaf
+ * preimage, letting an attacker prove membership of an internal node. The
+ * second preimage also costs an attacker nothing to construct for any *real*
+ * leaf, so this is not optional hardening.
  *
- * The Merkle root is immutable after construction: any change to the valuation
- * requires a new escrow contract. This guarantees that payouts cannot be
- * altered after commitment.
+ * `index` is the leaf's position in the canonical (deterministically sorted)
+ * leaf list. It is part of the preimage so that two contributors who happen to
+ * share the same address *and* bps get distinct leaves, and so the on-chain
+ * claim key is bound to the proof rather than supplied independently.
+ *
+ * ## Trust boundaries
+ *
+ * - `payoutRoot` is immutable. Changing the valuation requires a new escrow.
+ * - `datasetRoot` + `datasetId` are immutable and gated through
+ *   `IDatasetRegistry.isValidDataset`, which requires the registry record to be
+ *   **finalized** and not invalidated. A claim against a root still inside its
+ *   challenge window reverts.
+ * - `depositor` funds the escrow and is the only address allowed to sweep the
+ *   remainder after `expiryTimestamp + gracePeriod`.
+ * - The leaf does **not** bind `datasetId`, by design: a single valuation tree
+ *   can be funded by several independent escrows, and each escrow only ever
+ *   pays its own budget. What the leaf *does* bind is the account and its bps,
+ *   so nobody can claim someone else's share or inflate their own.
  */
-contract VerifiableDataEscrow {
-    bytes32 public immutable datasetMerkleRoot;
-    bytes32 public immutable datasetId;
-    IERC20 public immutable rewardToken;
-    uint256 public immutable totalPool;
-    uint256 public immutable totalShapleyBps;
-    /// @dev Dataset registry used to gate claims behind the dispute window.
+contract VerifiableDataEscrow is ReentrancyGuard {
+    using SafeERC20 for IERC20;
+    using BitMaps for BitMaps.BitMap;
+
+    /// @notice Basis-point denominator. A tree whose leaves sum to more than
+    ///         this can never be fully paid; the bridge guarantees exactly
+    ///         10 000 via largest-remainder apportionment.
+    uint256 public constant TOTAL_BPS = 10_000;
+
     IDatasetRegistry public immutable registry;
-    /// @dev Deployer, authorized to sweep unclaimed rewards.
-    address public immutable owner;
-    /// @dev Timestamp after which unclaimed tokens may be swept by the owner.
-    uint256 public immutable claimDeadline;
-    /// @dev Total tokens ever deposited into this escrow.
-    uint256 public totalDeposited;
-    /// @dev Total wei already paid out to claimants.
-    uint256 public totalClaimed;
+    bytes32 public immutable datasetId;
+    bytes32 public immutable datasetRoot;
+    bytes32 public immutable payoutRoot;
+    IERC20 public immutable payoutToken;
+    uint256 public immutable totalBudget;
+    uint256 public immutable expiryTimestamp;
+    uint256 public immutable gracePeriod;
+    address public immutable depositor;
 
-    mapping(address => bool) public hasClaimed;
+    /// @dev One bit per claimed leaf index.
+    BitMaps.BitMap private _claimedMap;
 
-    event RewardClaimed(address indexed contributor, uint256 amount, uint256 shapleyBps);
-    event Deposit(address indexed from, uint256 amount);
-    event Withdraw(address indexed to, uint256 amount);
+    /// @notice Sum of `bps` over all claimed leaves.
+    uint256 public totalClaimedBps;
+    /// @notice Sum of tokens actually transferred to claimants.
+    uint256 public totalClaimedAmount;
+    /// @notice True once `deposit()` has run.
+    bool public isDeposited;
 
-    /**
-     * @dev Construct the escrow with a committed Merkle root.
-     * @param _root          Merkle root of Shapley commitments (from Rust engine)
-     * @param _datasetId     Identifier for the dataset being valued
-     * @param _registry      DatasetRegistry address used to gate claims
-     * @param _token         ERC20 reward token
-     * @param _totalPool     Total token amount deposited for distribution
-     * @param _totalShapleyBps Sum of all Shapley basis points (must equal 10000)
-     * @param _claimDeadline Timestamp after which unclaimed tokens may be swept
-     */
+    event Deposited(address indexed depositor, uint256 amount);
+    event PayoutClaimed(
+        uint256 indexed index,
+        address indexed contributor,
+        uint256 bps,
+        uint256 payoutAmount
+    );
+    event UnclaimedSwept(address indexed recipient, uint256 amount);
+
+    error AlreadyDeposited();
+    error NotDeposited();
+    error ClaimWindowClosed();
+    error GracePeriodActive();
+    error InvalidDataset();
+    error InvalidProof();
+    error AlreadyClaimed();
+    error ExceedsTotalBps();
+    error Unauthorized();
+    error ZeroAddress();
+    error ZeroBudget();
+    error InvalidExpiry();
+    error NothingToSweep();
+
     constructor(
-        bytes32 _root,
+        address _registry,
         bytes32 _datasetId,
-        IDatasetRegistry _registry,
-        address _token,
-        uint256 _totalPool,
-        uint256 _totalShapleyBps,
-        uint256 _claimDeadline
+        bytes32 _datasetRoot,
+        bytes32 _payoutRoot,
+        address _payoutToken,
+        uint256 _totalBudget,
+        uint256 _expiryTimestamp,
+        uint256 _gracePeriod,
+        address _depositor
     ) {
-        require(_totalPool > 0, "pool must be positive");
-        require(_totalShapleyBps > 0, "total Shapley bps must be positive");
-        require(_claimDeadline > block.timestamp, "deadline must be in the future");
-        require(address(_registry) != address(0), "registry must be set");
-        datasetMerkleRoot = _root;
+        if (_registry == address(0) || _payoutToken == address(0) || _depositor == address(0)) {
+            revert ZeroAddress();
+        }
+        if (_totalBudget == 0) revert ZeroBudget();
+        if (_expiryTimestamp <= block.timestamp) revert InvalidExpiry();
+
+        registry = IDatasetRegistry(_registry);
         datasetId = _datasetId;
-        registry = _registry;
-        rewardToken = IERC20(_token);
-        totalPool = _totalPool;
-        totalShapleyBps = _totalShapleyBps;
-        claimDeadline = _claimDeadline;
-        owner = msg.sender;
+        datasetRoot = _datasetRoot;
+        payoutRoot = _payoutRoot;
+        payoutToken = IERC20(_payoutToken);
+        totalBudget = _totalBudget;
+        expiryTimestamp = _expiryTimestamp;
+        gracePeriod = _gracePeriod;
+        depositor = _depositor;
     }
 
     /**
-     * @dev Deposit reward tokens into the escrow. Callable by the dataset owner.
+     * @notice Pull exactly `totalBudget` from the depositor into escrow.
+     * @dev Restricted to `depositor`: otherwise a third party could fund the
+     *      escrow with a token they control or front-run the intended deposit
+     *      and permanently latch `isDeposited`.
      */
-    function deposit(uint256 amount) external {
-        require(amount > 0, "amount must be positive");
-        require(
-            rewardToken.transferFrom(msg.sender, address(this), amount),
-            "token transfer failed"
-        );
-        totalDeposited += amount;
-        emit Deposit(msg.sender, amount);
+    function deposit() external nonReentrant {
+        if (msg.sender != depositor) revert Unauthorized();
+        if (isDeposited) revert AlreadyDeposited();
+
+        isDeposited = true;
+        payoutToken.safeTransferFrom(depositor, address(this), totalBudget);
+        emit Deposited(depositor, totalBudget);
     }
 
     /**
-     * @dev Claim a proportional reward using a Merkle inclusion proof.
-     * @param proof          Merkle inclusion proof for the contributor's leaf
-     * @param contributor    The contributor's address
-     * @param datasetIdParam Dataset identifier (must match constructor)
-     * @param shapleyBps     Contributor's Shapley value in basis points
-     */
-    function claim(
-        bytes32[] calldata proof,
-        address contributor,
-        bytes32 datasetIdParam,
-        uint256 shapleyBps
-    ) external {
-        require(!hasClaimed[contributor], "already claimed");
-        require(shapleyBps > 0, "shapley bps must be positive");
-        require(shapleyBps <= totalShapleyBps, "shapley bps exceeds total");
-        require(datasetIdParam == datasetId, "dataset id mismatch");
-        // Gate the claim behind the DatasetRegistry dispute window: an upheld
-        // challenge invalidates the root and blocks all payouts against it.
-        require(
-            registry.isRootFinalized(datasetIdParam, datasetMerkleRoot),
-            "root not finalized"
-        );
-        require(
-            block.timestamp <= claimDeadline,
-            "claim period closed"
-        );
-
-        // Leaf: keccak256(abi.encode(contributor, datasetId, shapleyBps))
-        bytes32 leaf = keccak256(
-            abi.encode(contributor, datasetIdParam, shapleyBps)
-        );
-
-        require(
-            MerkleProof.verify(proof, datasetMerkleRoot, leaf),
-            "invalid merkle proof"
-        );
-
-        hasClaimed[contributor] = true;
-
-        // Payout = totalPool * shapleyBps / totalShapleyBps
-        uint256 payout = (totalPool * shapleyBps) / totalShapleyBps;
-        require(payout > 0, "payout is zero");
-
-        require(
-            rewardToken.transfer(contributor, payout),
-            "token transfer failed"
-        );
-
-        totalClaimed += payout;
-
-        emit RewardClaimed(contributor, payout, shapleyBps);
-    }
-
-    /**
-     * @dev Withdraw unclaimed tokens. Restricted to the deployer so escrowed
-     * rewards cannot be drained by an arbitrary caller.
-     */
-    function withdrawUnclaimed() external {
-        require(msg.sender == owner, "not owner");
-        require(
-            block.timestamp > claimDeadline,
-            "claim period not closed"
-        );
-        uint256 balance = rewardToken.balanceOf(address(this));
-        // Reserve wei for pending claimants: totalPool minus what's already paid.
-        uint256 reserved = totalPool > totalClaimed ? totalPool - totalClaimed : 0;
-        uint256 sweepable = balance > reserved ? balance - reserved : 0;
-        require(sweepable > 0, "nothing sweepable");
-        require(
-            rewardToken.transfer(msg.sender, sweepable),
-            "token transfer failed"
-        );
-        emit Withdraw(msg.sender, sweepable);
-    }
-
-    /**
-     * @dev Compute the expected leaf hash for a contributor (off-chain helper).
+     * @notice Compute the double-hashed leaf for `(index, account, bps)`.
+     * @dev Must stay byte-identical to
+     *      `dshap_core::provenance::bridge::compute_oz_leaf_hash`.
      */
     function computeLeaf(
-        address contributor,
-        bytes32 datasetIdParam,
-        uint256 shapleyBps
+        uint256 index,
+        address account,
+        uint256 bps
     ) public pure returns (bytes32) {
-        return keccak256(abi.encode(contributor, datasetIdParam, shapleyBps));
+        return keccak256(bytes.concat(keccak256(abi.encode(index, account, bps))));
+    }
+
+    /**
+     * @notice Claim the payout for one leaf.
+     * @param index   Leaf index inside the committed tree (also part of the leaf preimage).
+     * @param account Recipient and the address committed inside the leaf.
+     * @param bps     Basis points committed inside the leaf.
+     * @param proof   Sibling hashes from leaf to `payoutRoot`.
+     *
+     * @dev CEI: the claimed bit and both counters are written before the token
+     *      transfer, and `nonReentrant` covers the transfer for tokens with
+     *      hooks (ERC-777 and friends).
+     *
+     *      Deliberately *not* restricted to `msg.sender == account`. The payout
+     *      always goes to `account`, so a third-party submitter can only pay
+     *      the contributor's gas. Requiring `msg.sender == account` would break
+     *      relayers and multisig collection for no security gain.
+     */
+    function claim(
+        uint256 index,
+        address account,
+        uint256 bps,
+        bytes32[] calldata proof
+    ) public virtual nonReentrant {
+        if (!isDeposited) revert NotDeposited();
+        if (block.timestamp > expiryTimestamp) revert ClaimWindowClosed();
+        if (_claimedMap.get(index)) revert AlreadyClaimed();
+        if (!registry.isValidDataset(datasetId, datasetRoot)) revert InvalidDataset();
+
+        bytes32 leaf = computeLeaf(index, account, bps);
+        if (!MerkleProof.verify(proof, payoutRoot, leaf)) revert InvalidProof();
+
+        _claimedMap.set(index);
+        totalClaimedBps += bps;
+        if (totalClaimedBps > TOTAL_BPS) revert ExceedsTotalBps();
+
+        uint256 payoutAmount = (totalBudget * bps) / TOTAL_BPS;
+        // Skip the transfer for zero-bps leaves: some tokens revert on a zero
+        // amount, and a zero-utility row must still be able to mark itself
+        // claimed instead of bricking forever.
+        if (payoutAmount != 0) {
+            totalClaimedAmount += payoutAmount;
+            payoutToken.safeTransfer(account, payoutAmount);
+        }
+
+        emit PayoutClaimed(index, account, bps, payoutAmount);
+    }
+
+    /**
+     * @notice Recover whatever is left once the claim window and grace period
+     *         have both elapsed. Depositor only.
+     *
+     * @dev This is the mitigation for the "contributor lost their key" case.
+     *      The previous implementation reserved `totalBudget - totalClaimed`,
+     *      which meant the genuinely-unclaimed remainder could never be
+     *      withdrawn by anyone — a permanent lockup. After the deadline every
+     *      claim reverts with `ClaimWindowClosed`, so the whole balance is dead
+     *      weight and returning it is strictly correct.
+     */
+    function sweepUnclaimed(address recipient) external nonReentrant {
+        if (msg.sender != depositor) revert Unauthorized();
+        if (recipient == address(0)) revert ZeroAddress();
+        // Checked arithmetic: an overflowing `expiry + grace` would revert here
+        // rather than silently wrapping the deadline into the past.
+        if (block.timestamp <= expiryTimestamp + gracePeriod) revert GracePeriodActive();
+
+        uint256 remaining = payoutToken.balanceOf(address(this));
+        if (remaining == 0) revert NothingToSweep();
+
+        payoutToken.safeTransfer(recipient, remaining);
+        emit UnclaimedSwept(recipient, remaining);
+    }
+
+    /// @notice True once the leaf at `index` has been paid or marked claimed.
+    function isClaimed(uint256 index) external view returns (bool) {
+        return _claimedMap.get(index);
     }
 }
