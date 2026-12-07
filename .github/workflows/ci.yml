@@ -22,11 +22,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy Zero-Warning Audit
         run: cargo clippy -p dshap-core -- -D warnings
-      - name: Run Unit, Fuzz & Numerical Invariant Suites (42 Tests)
-        run: cargo test -p dshap-core --release
+      - name: Run Unit, Fuzz & Numerical Invariant Suites
+        run: cargo test --all --release
+      - name: Cross-Language Merkle Leaf/Root Parity
+        run: cargo test -p dshap-core test_oz_merkle_leaf_encoding test_oz_merkle_root_encoding
 
   python-engine:
-    name: Python Engine (189 Tests)
+    name: Python Engine (210 Tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
