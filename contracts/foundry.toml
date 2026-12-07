@@ -6,6 +6,8 @@ solc_version = '0.8.20'
 remappings = [
     "@openzeppelin/=lib/openzeppelin-contracts/",
 ]
+viaIR = true
+optimizer = true
 
 [dependencies]
 openzeppelin-contracts = "github:OpenZeppelin/openzeppelin-contracts@v5.0.0"

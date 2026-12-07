@@ -53,6 +53,10 @@ benchmarks/hf_runs/
 # test scratch directories (random names from test temp paths)
 tmp*/
 
+# pip install artifacts (from failed installs)
+pip-metadata-*/
+pip-unpack-*/
+
 # foundry artifacts and dependencies (fetched, not vendored)
 contracts/lib/
 contracts/out/
