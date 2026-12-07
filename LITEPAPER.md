@@ -11,7 +11,7 @@
 Decentralized data pipelines and machine learning teams need practical tools to (1) verify that a training dataset matches a committed cryptographic manifest without exhausting system memory, (2) estimate per-row data utility on labeled tasks without retraining models $O(2^N)$ times, and (3) distribute payments proportionally on-chain without rounding insolvency.
 
 `dshap` implements a three-part engineering pipeline:
-1. **Bounded-Memory RFC 6962 Streaming (`dshap-core`):** Processes line-delimited datasets in 64 MiB `memmap2` windows using an $O(\log N)$ subtree accumulator (`MerkleAccumulator`), achieving ~445 MB/s throughput in ~68 MB of resident memory with crash-recoverable frontier checkpoints (9.9× a per-line Python `hashlib` loop, measured).
+1. **Bounded-Memory RFC 6962 Streaming (`dshap-core`):** Processes line-delimited datasets in 64 MiB `memmap2` windows using an $O(\log N)$ subtree accumulator (`MerkleAccumulator`), achieving ~673 MB/s throughput in ~68 MB of resident memory with crash-recoverable frontier checkpoints (3.7–10.1× a per-line Python `hashlib` loop, measured).
 2. **Surrogate KNN-Shapley Valuation with First-Seen Deduplication:** Implements Jia et al.'s (2019) $O(M \cdot N \log N)$ backward recurrence for $K$-Nearest Neighbors classification and continuous regression surrogates, paired with timestamp-ordered first-seen deduplication and KNN label-consistency filtering.
 3. **Largest-Remainder EVM Escrow (`VerifiableDataEscrow.sol`):** Maps non-negative contributor utility vectors onto the discrete $10,000$-basis-point simplex via Hamilton's method and settles ERC-20 payouts against an OpenZeppelin sorted-pair `keccak256` Merkle tree gated by a challengeable `DatasetRegistry`.
 
@@ -115,14 +115,125 @@ To map continuous scores $\Phi \in \mathbb{R}^N$ into integer basis points for s
 4. The residual $R = 10,000 - \sum_{i=1}^N \lfloor q_i \rfloor$ is distributed by awarding $+1\text{ bps}$ to the $R$ contributors with the largest remainders $r_i$ (tie-broken by ascending index).
 
 ### 3.3 Dual-Tree Separation and Solidity Escrow (`contracts/`)
-Off-chain dataset manifests use `Rfc6962Sha256Root`, while on-chain ERC-20 settlement (`VerifiableDataEscrow.sol`) uses `OzKeccak256Root`:
-* **Leaf Construction:** Requires a validated 20-byte Ethereum address (`0x...`) per contributor and computes the double-hashed ABI leaf expected by OpenZeppelin `MerkleProof.verify`:
-  $$\text{Leaf}_i = \text{keccak256}\big(\text{keccak256}(\text{abi.encode}(\text{contributor}_i, \text{datasetId}, \text{bps}_i))\big)$$
-* **Internal Nodes:** Commutative sorted-pair hashing $\text{keccak256}(\min(L, R) \parallel \max(L, R))$.
-* **Dispute & Solvency Guards:** `VerifiableDataEscrow` queries `DatasetRegistry.sol` to verify the dataset root is registered and not under an active or upheld challenge, enforces `totalShapleyBps == 10000`, and restricts `withdrawUnclaimed()` until after `claimDeadline`.
 
-### 3.4 Zero-Knowledge Prototype Status (`zk/`)
-The repository includes a Noir circuit (`zk/src/main.nr`) and companion contract (`ZkVerifiableDataEscrow.sol`) illustrating how Poseidon commitments and nullifiers can decouple a claimant's payout address from their leaf index. In `v0.2.0`, this path is an **unwired specification**: witness generation in Rust and live `UltraVerifier.sol` deployment are planned for a future release.
+Off-chain dataset manifests use `Rfc6962Sha256Root`, while on-chain ERC-20
+settlement (`VerifiableDataEscrow.sol`) uses `OzKeccak256Root`. Both tree types
+use commutative sorted-pair hashing $\text{keccak256}(\min(L, R) \parallel
+\max(L, R))$, matching OpenZeppelin `MerkleProof.verify`.
+
+#### Leaf construction (double-hashed, second-preimage resistant)
+
+Requires a validated 20-byte Ethereum address per contributor and computes:
+
+$$\text{Leaf}_i = \text{keccak256}\Big(\text{keccak256}\big(\text{abi.encode}(\text{index}_i, \text{account}_i, \text{bps}_i)\big)\Big)$$
+
+The inner hash prevents a 64-byte internal-node concatenation from being
+reinterpreted as a leaf preimage. `index` is the leaf's position in the
+canonically sorted tree, so two contributors sharing `(account, bps)` still get
+distinct leaves. The Rust bridge (`compute_oz_leaf_hash`, `oz_hash_pair`) is
+pinned byte-for-byte to these Solidity constants via
+`test_oz_merkle_leaf_encoding` / `test_oz_merkle_root_encoding`.
+
+#### Security invariants in `VerifiableDataEscrow`
+
+| Invariant | Mechanism |
+| :--- | :--- |
+| ERC-20 transfer safety | `SafeERC20` (`safeTransfer`, `safeTransferFrom`) — handles non-standard tokens (USDT, BNB) that return `void` or `false` |
+| Reentrancy | `ReentrancyGuard` (`nonReentrant`) on all state-changing functions; CEI ordering (state written before token transfer) |
+| Claim tracking | `BitMaps.BitMap` (1 bit per claim index, ~2,500 gas warm, strict index boundary) |
+| Payout cap | `totalClaimedBps <= 10_000` — prevents overpayment even with a buggy proof |
+| Claim window | `expiryTimestamp`; claims revert with `ClaimWindowClosed` after expiry |
+| Fund recovery | `sweepUnclaimed(recipient)` — depositor only, after `expiryTimestamp + gracePeriod`, returns the full remaining balance (the previous `totalBudget - totalClaimed` reserve caused a permanent lockup) |
+| Zero-bps leaves | Can be marked claimed without a token transfer (no brick on zero-amount transfers) |
+
+#### `DatasetRegistry` — bonded challenge window
+
+`registerDataset(root, challengeDuration)` is `payable`: it enforces
+`minChallengeDuration` and `minChallengeBond`, computes
+`datasetId = keccak256(root, sender, timestamp)`, and returns it to the escrow.
+The bond is refunded on `finalizeDataset` (after the challenge window) and
+forfeited on `invalidateDataset` (owner-only). Roots are immutable per
+registration — a corrected dataset must be registered as a new record.
+
+`isValidDataset(datasetId, expectedRoot)` returns `true` **only** when
+`finalized && !invalidated && root == expectedRoot`. Claims against a root still
+inside its challenge window revert with `InvalidDataset` — this prevents a
+malicious submitter from registering a fake root and draining an escrow before
+the dispute period expires.
+
+#### `ZkVerifiableDataEscrow` — proof-gated subclass
+
+`ZkVerifiableDataEscrow` extends `VerifiableDataEscrow` and adds
+`verifyShapleyProof(bytes proof)`, which verifies an `IUltraVerifier` proof over
+`[datasetRoot, payoutRoot]` before any claim is allowed. The verifier is
+trusted; a malicious verifier that always returns `true` reduces the contract to
+the parent escrow. The proof does not bind `address(this)` or `totalBudget`, so
+a valid proof can be replayed into another escrow with the same root pair —
+adding these to the public inputs requires a circuit change.
+
+The original Poseidon-nullifier anonymous-claim path is preserved as a separate
+contract, `AnonymousClaimEscrow` (with `SafeERC20`, `ReentrancyGuard`, and an
+aggregate `totalClaimedBps` cap), so both cryptographic primitives remain
+cleanly decoupled.
+
+### 3.4 Zero-Knowledge Gates (`contracts/`)
+
+`ZkVerifiableDataEscrow` extends `VerifiableDataEscrow` and adds
+`verifyShapleyProof(bytes proof)`, which verifies an `IUltraVerifier` proof over
+`[datasetRoot, payoutRoot]` before any claim is allowed. The `IUltraVerifier`
+interface is defined in `contracts/src/IUltraVerifier.sol`; the contract treats
+a verifier `revert` as a bug (not a rejection) and requires `verify` to return
+`false` on invalid proofs.
+
+The original Poseidon-nullifier anonymous-claim path is preserved as a separate
+contract, `AnonymousClaimEscrow` (`SafeERC20`, `ReentrancyGuard`, aggregate
+`totalClaimedBps` cap), so the ZK derivation gate and the anonymous nullifier
+primitive remain cleanly decoupled.
+
+**Trust boundary:** the verifier is trusted — a malicious verifier that always
+returns `true` reduces `ZkVerifiableDataEscrow` to the parent escrow. No witness
+generator or live `UltraVerifier.sol` is wired end-to-end yet; the Noir circuit
+in `zk/src/main.nr` implements the 5-input anonymous-claim layout, not the
+2-input `[datasetRoot, payoutRoot]` derivation layout. Wiring a live verifier
+requires a circuit change and is planned for a future release.
+
+**Trust boundary:** the verifier is trusted — a malicious verifier that always
+returns `true` reduces `ZkVerifiableDataEscrow` to the parent escrow. No witness
+generator or live `UltraVerifier.sol` is wired end-to-end yet; the Noir circuit
+in `zk/src/main.nr` implements the 5-input anonymous-claim layout, not the
+2-input `[datasetRoot, payoutRoot]` derivation layout. Wiring a live verifier
+requires a circuit change and is planned for a future release.
+
+---
+
+## 4. Hugging Face Ingestion & Semantic Embeddings (`src/dshap/ingest/hf.py`)
+
+`dshap` includes an offline HF Hub ingestion pipeline that exports datasets into
+the standard benchmark manifest format (`data.jsonl` + `vectors.npy` +
+`labels.txt`) without requiring PyTorch, SentenceTransformers, or any model
+downloads:
+
+| Component | What it does | Defaults |
+| :--- | :--- | :--- |
+| `HfDatasetSpec` | Dataset split specification (id, config, split, text/label/id fields) | `embed_model="hashing"`, `embed_dim=64` |
+| `export()` | Loads a split, writes JSONL manifest + embedding arrays | Single-pass dataset read |
+| `HashingVectorizer` + JL | Word n-grams (1–2) hashed to 4096 dims, orthogonally projected to 64 dims | Seed `0xD54A9`, no `.fit()`, no network |
+| `scripts/bench_hf.py` | End-to-end benchmark: export → Merkle root → KNN-Shapley → dedup check | `validation_size=500` (fixed M, not a fraction of N) |
+
+The hashing n-gram embedding preserves semantic geometry: texts sharing words or
+bigrams map to nearby vectors, giving non-trivial KNN-Shapley utility
+($\nu_{\text{full}} \approx 0.78\text{–}0.88$ on labeled binary/multi-class data)
+without the 1–2 GiB model download and GPU requirement of sentence-transformers.
+Use `--embed-model deterministic` for backwards-compatible whole-string hash
+pseudo-vectors (coin-flip KNN utility, kept for legacy comparison), or pass a
+sentence-transformers model name for full transformer embeddings when PyTorch is
+available.
+
+Example — IMDB sanity tier (offline, ~5k rows):
+```bash
+python scripts/bench_hf.py --dataset imdb --split train --max-rows 5000 \
+    --embed-model hashing --k 10 --validation-size 500 --embed-dim 64 --run-dedup
+```
 
 ---
 

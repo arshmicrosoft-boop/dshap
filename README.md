@@ -19,7 +19,7 @@
 | **KNN-Shapley Valuation** (`knn.rs`, `src/dshap/knn/`) | Computes exact Shapley values (to $\sim 10^{-16}$ against brute force) for a $K$-Nearest Neighbors surrogate model in $O(M \cdot N \log N)$ time (Jia et al., 2019) across classification and continuous regression targets. | Exact for the **KNN surrogate over embeddings/features**, not for downstream neural network weight updates or RLHF training dynamics. Best suited for labeled, annotation, or preference datasets. |
 | **Copycat & Spam Filtering** (`bittensor_validator_hook.py`) | Timestamp-ordered **first-seen deduplication** (`sybil_epsilon`) zeroes exact copies and $\epsilon$-ball near-duplicates so the earliest submitter keeps 100% of the cluster score. Paired with a KNN label-consistency check for mislabeled rows. | Heavy semantic rewrites that land outside the embedding distance threshold $\epsilon$ can still evade geometric deduplication. |
 | **Validator Aggregation** (`aggregate.py`) | Coordinate-wise $\alpha$-trimmed mean across multiple validators' holdout sets, followed by Hamilton largest-remainder apportionment to $10,000\text{ bps}$. | **Reduces and bounds** the influence of a $<\alpha$ colluding minority to the spread of honest validators; does **not** make colluder influence zero when honest scores vary. Whoever chooses the holdout set $Q$ controls the valuation. |
-| **On-Chain Escrow** (`VerifiableDataEscrow.sol`, `DatasetRegistry.sol`) | Enforces that ERC-20 payouts match a committed OpenZeppelin `keccak256` Merkle tree (`OzKeccak256Root`), gated by `DatasetRegistry` challenge finality and a claim deadline. | Proves payouts match the committed score tree; does **not** cryptographically prove on-chain that off-chain Shapley scores were computed honestly. |
+| **On-Chain Escrow** (`VerifiableDataEscrow.sol`, `DatasetRegistry.sol`) | `SafeERC20` transfers, `ReentrancyGuard` + CEI on all state changes, `BitMaps.BitMap` claim tracking (1 bit per claim), double-hashed OpenZeppelin leaves `keccak256(bytes.concat(keccak256(abi.encode(index, account, bps))))`, `sweepUnclaimed` after `expiryTimestamp + gracePeriod` (depositor only). `DatasetRegistry` enforces a bonded timelock challenge window (`minChallengeBond`, `minChallengeDuration`, `onlyOwner` invalidation with bond forfeiture); `isValidDataset` requires `finalized && !invalidated`, so claims are blocked during an active challenge window. | Proves payouts match the committed score tree; does **not** cryptographically prove on-chain that off-chain Shapley scores were computed honestly. `invalidateDataset` is `onlyOwner` adjudication with skin-in-the-game, not decentralized arbitration. |
 
 ---
 
@@ -120,6 +120,36 @@ so the result stays reproducible rather than becoming folklore.
 
 ---
 
+## Hugging Face Ingestion & Semantic Embeddings (`src/dshap/ingest/hf.py`)
+
+`dshap` includes an offline HF Hub ingestion pipeline that exports datasets into
+the standard benchmark manifest format (`data.jsonl` + `vectors.npy` + `labels.txt`)
+without requiring PyTorch, SentenceTransformers, or any model downloads:
+
+| Component | What it does | Defaults |
+| :--- | :--- | :--- |
+| `HfDatasetSpec` | Dataset split specification (id, config, split, text/label/id fields) | `embed_model="hashing"`, `embed_dim=64` |
+| `export()` | Loads a split, writes JSONL manifest + embedding arrays | Single-pass dataset read |
+| `HashingVectorizer` + JL | Word n-grams (1–2) hashed to 4096 dims, orthogonally projected to 64 dims | Seed `0xD54A9`, no `.fit()`, no network |
+| `scripts/bench_hf.py` | End-to-end benchmark: export → Merkle root → KNN-Shapley → dedup check | `validation_size=500` (fixed M, not a fraction of N) |
+
+The hashing n-gram embedding preserves semantic geometry: texts sharing words or
+bigrams map to nearby vectors, giving non-trivial KNN-Shapley utility
+($\nu_{\text{full}} \approx 0.78\text{–}0.88$ on labeled binary/multi-class data)
+without the 1–2 GiB model download and GPU requirement of sentence-transformers.
+Use `--embed-model deterministic` for backwards-compatible whole-string hash
+pseudo-vectors (coin-flip KNN utility, kept for legacy comparison), or pass a
+sentence-transformers model name for full transformer embeddings when PyTorch is
+available.
+
+Example — IMDB sanity tier (offline, ~5k rows):
+```bash
+python scripts/bench_hf.py --dataset imdb --split train --max-rows 5000 \
+    --embed-model hashing --k 10 --validation-size 500 --embed-dim 64 --run-dedup
+```
+
+---
+
 ## Quickstart
 
 ### 1. Build & Test
@@ -163,8 +193,8 @@ The validator plugin (`DshapBittensorScorer`) runs:
 | **Rust RFC 6962 Streaming & Checkpoint Resume** (`merkle.rs`, `stream.rs`) | **Implemented** | Unit, proptest fuzz, and killed-job resume tests passing |
 | **Exact KNN-Shapley + Continuous Kernels + First-Seen Dedup** (`knn.rs`, `exact.py`) | **Implemented** | Matches brute-force enumeration to $\sim 10^{-16}$ |
 | **4-Stage Bittensor Validator Plugin** (`examples/bittensor_validator_hook.py`) | **Implemented** | 5 regression tests in `tests/test_bittensor_hook.py` |
-| **Solidity `DatasetRegistry` & `VerifiableDataEscrow`** (`contracts/`) | **Local Anvil Tested** | 15 Foundry unit & fuzz tests passing; **not yet deployed to live L2 testnet/mainnet** |
-| **Noir ZK Anonymous Escrow** (`zk/src/main.nr`, `ZkVerifiableDataEscrow.sol`) | **Prototype / Unwired** | Circuit and contract templates written; **no witness generator or live `UltraVerifier.sol` wired end-to-end** |
+| **Solidity `DatasetRegistry` & `VerifiableDataEscrow`** (`contracts/`) | **Implemented** | 67 Foundry tests (unit, fuzz, invariant, reentrancy, cross-language leaf/root parity) with `--fuzz-runs 10000`; **not yet deployed to live L2 testnet/mainnet** |
+| **ZK Gates** (`ZkVerifiableDataEscrow.sol`, `AnonymousClaimEscrow.sol`, `IUltraVerifier`) | **Implemented** | `ZkVerifiableDataEscrow` is a `VerifiableDataEscrow` subclass gated by `verifyShapleyProof(bytes)` over `[datasetRoot, payoutRoot]` via `IUltraVerifier`; `AnonymousClaimEscrow` preserves the Poseidon-nullifier path as a separate contract. No witness generator or live `UltraVerifier.sol` wired end-to-end yet. |
 | **PyPI Package Release** (`.github/workflows/publish.yml`) | **Configured** | OIDC workflow ready; wheels not yet published to PyPI |
 
 ---
