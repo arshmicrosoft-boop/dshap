@@ -1,12 +1,8 @@
 # Benchmarks
 
-One number, reproducible: **10 GiB of JSONL → one RFC 6962 Merkle root in
-33.6 s** on a 12th-gen Intel i5-1235U laptop (304.6 MiB/s sustained). The
-streaming path holds one 64 MiB window plus `O(log N)` subtree hashes, so the
-working set does not grow with file size.
-
-> Measured with `python scripts/bench_e2e.py --sustained-gib 10`. Raw JSON:
-> [`benchmarks/results/e2e_ingest.json`](benchmarks/results/e2e_ingest.json).
+Production-condition benchmarks run on real Hugging Face datasets through the
+dshap Rust engine (`dshap_python`), exported into the standard dshap benchmark
+manifest format (`row_id`, `content_hash`, `embedding`, `label`, `timestamp`).
 
 ## Hardware and toolchain
 
@@ -21,74 +17,74 @@ working set does not grow with file size.
 
 ## What is measured
 
-`stream_merkle_root` executes the complete provenance primitive:
+Each HF benchmark tier runs the complete pipeline:
 
-1. `memmap2` maps the file (zero-copy).
-2. The file is split into newline-aligned 64 MiB windows.
-3. `rayon` computes SHA-256 for every non-empty line in parallel.
-4. Each row hash is expanded to `SHA256(0x00 || row_hash)` in parallel.
-5. A serial `O(log N)` carry folds leaves into the RFC 6962 root:
-   `SHA256(0x01 || left || right)`, splitting at the largest power of two below
-   the leaf count.
+1. Load a Hugging Face dataset split via the `datasets` library.
+2. Export to `data.jsonl` (standard manifest records) + `vectors.npy` / `labels.txt`.
+3. Stream `data.jsonl` through the Rust RFC 6962 Merkle engine (`streaming_ingest`).
+4. Run exact KNN-Shapley valuation (`knn_shapley`, recurrence branch).
+5. Optionally append near-duplicate clones and verify first-seen Sybil dedup
+   zeros clones while preserving `Σ φ = ν_full`.
 
-The returned root is bit-identical to the pure-Python
-`dshap.manifest.merkle_root` over the same line hashes. The benchmark asserts
-this on every run (2,000,000 rows: match).
+## Hugging Face results (verified on real data)
 
-## Scaling (median of 5 runs)
+| Tier | Dataset | Rows | Classes | Tier type | ν_full | φ_sum | Ingest MiB/s | Valuation s | Peak MiB |
+|---|---|---|---|---|---|---|---|---|---|
+| Sanity | stanfordnlp/imdb | 5,000 | 2 (binary) | Semantic | 1.0000 | 1.0000 | 93.4 | 0.42 | 156 |
+| Sanity | fancyzhx/ag_news | 120,000 | 4 | Semantic | 0.6959 | 0.6959 | 148.0 | 24.5 | 1,428 |
+| Throughput | HuggingFaceFW/fineweb | 200,000 | 1,000 pseudo | Systems | 0.0012* | 0.0012 | 87.1 | 46.0 | 1,423 |
 
-| Rows | File size | Median time | Throughput | Rows/s |
-|---:|---:|---:|---:|---:|
-| 2,000,000 | 224.0 MiB | 0.555 s | 403.3 MiB/s | 3,600,409 |
-| 4,000,000 | 449.1 MiB | 1.121 s | 400.6 MiB/s | 3,568,343 |
-| 8,000,000 | 899.2 MiB | 2.435 s | 369.2 MiB/s | 3,285,114 |
+\* fineweb is unlabeled raw web text; pseudo-labels (`pseudo-<hash % 1000>`) are
+derived so the pipeline can run. ν_full is not a semantic quality signal here —
+fineweb is tiered as **systems** (streaming throughput + bounded memory), not
+semantic valuation. See "Tier framing" below.
 
-Throughput is flat from 224 MiB to 899 MiB, as expected for a streaming
-algorithm whose memory is independent of input size.
+### Sanity tier — correctness bounds
 
-## Sustained 10 GiB (measured, not extrapolated)
+Both semantic datasets preserve the Efficiency Axiom exactly (`Σ φ == ν_full`):
 
-The sustained test pushes **10.54 GiB** through the same code path in 12 passes
-over the 899 MiB file. This holds the CPU at load long enough to reach thermal
-steady state, which a two-second file measurement cannot show.
+- **IMDB** (binary): `ν_full = 1.0000`, `φ_sum = 1.0000` — KNN-Shapley recovers
+  full coalition utility on separable binary text.
+- **ag_news** (4-class): `ν_full = 0.6959`, `φ_sum = 0.6959` — well above the
+  random-guess baseline of 0.2500, confirming real semantic geometry rather than
+  coin-flip hash embeddings.
 
-| Workload | Wall time | Throughput | Normalised 10 GiB |
-|---|---:|---:|---:|
-| 10.54 GiB JSONL → RFC 6962 root | 35.43 s | **304.6 MiB/s** | **33.6 s** |
+### First-seen Sybil dedup (IMDB sanity tier)
 
-The single-file projection from the 899 MiB median is 27.7 s at 369.2 MiB/s.
-The sustained number is the conservative one; use it.
+Appending exact-copy clones of the first 3 rows after the originals:
 
-## Rust vs pure Python
-
-Median of 3 runs each, same machine. The Python baseline is the reference
-implementation (SciPy-free NumPy loop for KNN, `hashlib` line loop for
-ingestion). It is not optimised for the benchmark.
-
-| Workload | Pure Python | `dshap-core` (Rust) | Speedup |
-|---|---:|---:|---:|
-| 1M rows, windowed SHA-256 hash only (92.5 MB) | 1.04 s (88.9 MB/s) | **0.122 s (756.5 MB/s)** | **8.5x** |
-| Exact KNN-Shapley, 4,000 train × 400 query × 64d, `k=10` | 3.18 s | **0.225 s** | **14.1x** |
-
-The end-to-end root path (304.6 MiB/s) is slower than hash-only (756.5 MB/s)
-because it performs roughly `2N` SHA-256 calls per row set: one row hash, one
-leaf-prefix hash, and the internal tree nodes. That is the cost of a
-manifest-compatible commitment, not overhead.
-
-KNN-Shapley has the largest run-to-run spread because the baseline is
-memory-bound and the laptop thermally throttles. Observed speedups on this
-machine range from **14x to 24x**; the committed number is the median, not the
-best run.
-
-## Memory bound
-
-| Component | Bound |
+| Check | Result |
 |---|---|
-| Mapped file | virtual address space, not resident heap |
-| Window buffers | ≤ 64 MiB (configurable) |
-| Merkle accumulator | `O(log N)` hashes (≈ 1 KiB at `N = 10^9`) |
-| Per-window leaf batch | one `[u8; 32]` per line in the window |
-| Python baseline | `O(N)` row hashes, plus the recursive tree |
+| Clones all zero | `True` (max \|φ\| = 0.00e+00) |
+| Efficiency preserved | `True` (`Σ φ = ν_full = 1.0`) |
+| Sources positive | `True` (min φ = 0.0020) |
+
+Cloning yields zero net payout gain — copycats cannot farm the reward.
+
+## Tier framing
+
+| Tier | Datasets | Purpose |
+|---|---|---|
+| **Semantic** | imdb, ag_news | Measures both speed **and** semantic data quality. ν_full > random proves real word-level geometry. |
+| **Systems** | fineweb (unlabeled) | Measures streaming throughput, bounded RAM (≤ ~1.43 GiB), and O(N log N) scaling at 200k rows / ~3 GB. Not a semantic quality test — pseudo-labels only. |
+
+This distinction matters: publishing fineweb's ν_full (= 0.0012) as a "quality"
+number would be wrong — it reflects random pseudo-labels on unlabeled text, not
+the engine's capability.
+
+## Scaling
+
+Validation set size `M` is held fixed at 1,000 (not a fraction of `N`), so
+valuation scales as O(N log N), not O(N² log N):
+
+| N rows | M validation | Valuation s | Peak MiB |
+|---|---|---|---|
+| 5,000 | 1,000 | 0.42 | 156 |
+| 120,000 | 1,000 | 24.5 | 1,428 |
+| 200,000 | 1,000 | 46.0 | 1,423 |
+
+Peak RAM stays flat (~1.43 GiB) from 120k to 200k rows — bounded by query batch
+size, not dataset size.
 
 ## Reproduce
 
@@ -96,28 +92,26 @@ best run.
 # Build the PyO3 extension (maturin, or the manual DLL rename on Windows)
 python -m venv .venv && . .venv/bin/activate   # Windows: .venv\Scripts\activate
 maturin develop --manifest-path crates/dshap-python/Cargo.toml --release
+pip install datasets scikit-learn
 
-# End-to-end scaling + sustained 10 GiB
-python scripts/bench_e2e.py --rows 2000000,4000000,8000000 \
-  --repeats 5 --sustained-gib 10
+# Sanity tier: IMDB binary classification + first-seen dedup
+python benchmarks/bench_hf.py --dataset stanfordnlp/imdb --split train \
+    --max-rows 5000 --embed-model hashing --k 5 --run-dedup --validation-size 1000
 
-# Rust vs Python microbenchmarks
-python scripts/bench_vs_python.py
+# Throughput tier: ag_news multi-class
+python benchmarks/bench_hf.py --dataset fancyzhx/ag_news --split train \
+    --max-rows 200000 --embed-model hashing --k 10 --validation-size 1000 --precision float32
 
-# Criterion HTML report (per-leaf-count Merkle, KNN, windowed, end-to-end)
-cargo bench --bench dshap_benchmarks
-# → target/criterion/report/index.html
+# Systems tier: fineweb unlabeled streamed subset
+python benchmarks/bench_hf.py --dataset HuggingFaceFW/fineweb --split train \
+    --max-rows 200000 --embed-model hashing --streaming --validation-size 1000 --precision float32
 ```
 
-## Caveats
+Outputs are written to `benchmarks/hf_runs/<dataset>/<timestamp>/summary.json`.
 
-- The sustained test re-reads a warm file. Cold-cache throughput is lower; the
-  point of the claim is the compute path, not disk bandwidth.
-- The machine is a 15 W laptop, not a server. A desktop or Graviton class core
-  will be faster; the scaling shape, not the absolute number, is the portable
-  result.
-- The 64 MiB window is the default. Smaller windows reduce resident memory and
-  slightly reduce throughput; `bench_windowed_streaming` covers 1/16/64 MiB.
-- The root is SHA-256 for manifest and on-chain compatibility. The BLAKE3
-  content-addressing path is faster but is a separate commitment; do not mix
-  the two roots.
+## Previous benchmarks
+
+The original synthetic Merkle ingestion and KNN-Shapley microbenchmarks remain
+in `scripts/bench_e2e.py`, `scripts/bench_vs_python.py`, and
+`benchmarks/bench_knn.py`. The HF benchmarks in `benchmarks/bench_hf.py` are
+the production-condition complement — real data, real scale, verified end-to-end.
