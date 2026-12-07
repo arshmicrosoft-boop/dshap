@@ -27,35 +27,29 @@
 
 ## Architecture
 
-`dshap` processes a raw dataset through three sequential layers:
+`dshap` processes a raw dataset through four sequential layers, from raw bytes to on-chain escrow:
 
-```
-┌──────────────────────────────────────────────────────────────────────┐
-│                         RAW DATASET (JSONL/CSV)                      │
-└────────────────┬─────────────────────────────────────────────────────┘
-                 │
-        ┌────────▼────────┐
-        │  LAYER 1:       │
-        │  PROVENANCE     │
-        │  (Rust)         │
-        └────────┬────────┘
-                 │  RFC 6962 root, O(log N) RAM, checkpoint resume
-        ┌────────▼────────┐
-        │  LAYER 2:       │
-        │  VALUATION      │
-        │  (Rust + PyO3)  │
-        └────────┬────────┘
-                 │  KNN-Shapley φ, first-seen dedup, label-consistency
-        ┌────────▼────────┐
-        │  LAYER 3:       │
-        │  SETTLEMENT     │
-        │  (Solidity)     │
-        └─────────────────┘
-                  │
-        ┌────────▼────────┐
-        │  EVM ESCROW     │
-        │  (Arbitrum)     │
-        └─────────────────┘
+```mermaid
+flowchart TD
+    classDef layer fill:#1f2937,stroke:#3b82f6,stroke-width:2px,color:#fff,font-family:monospace
+    classDef data fill:#064e3b,stroke:#10b981,stroke-width:2px,color:#fff,font-family:monospace
+    classDef gate fill:#7c3aed,stroke:#a855f7,stroke-width:2px,color:#fff,font-family:monospace
+
+    RAW[("📦 RAW DATASET<br/>JSONL / CSV")]:::data
+    L1["LAYER 1 · PROVENANCE<br/><small>Rust · RFC 6962 · O(log N) RAM</small>"]:::layer
+    L2["LAYER 2 · VALUATION<br/><small>KNN-Shapley · Dedup · Label-Consistency</small>"]:::layer
+    L3["LAYER 3 · SETTLEMENT<br/><small>Solidity · Merkle Escrow · Hamilton bps</small>"]:::layer
+    EVM["🔗 EVM ESCROW<br/><small>Arbitrum Sepolia · SafeERC20 · BitMaps</small>"]:::gate
+
+    RAW -->|"RFC 6962 root<br/>64 MiB windows"| L1
+    L1 -->|"Merkle root + dedup<br/>first-seen priority"| L2
+    L2 -->|"φ vector + bps tree<br/>double-hashed leaves"| L3
+    L3 -->|"Merkle proofs<br/>claim + sweep"| EVM
+
+    linkStyle 0 stroke:#10b981,stroke-width:2px
+    linkStyle 1 stroke:#3b82f6,stroke-width:2px
+    linkStyle 2 stroke:#8b5cf6,stroke-width:2px
+    linkStyle 3 stroke:#a855f7,stroke-width:2px
 ```
 
 ### Layer 1 — Provenance (`crates/dshap-core/src/merkle.rs`, `stream.rs`)
