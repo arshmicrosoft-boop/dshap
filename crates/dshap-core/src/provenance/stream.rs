@@ -13,7 +13,7 @@
 
 use crate::error::{DshapCoreError, Result};
 use crate::hash::{blake3, sha256};
-use crate::merkle::{leaf_hash_from_row, MerkleAccumulator, MerkleProofStep};
+use crate::merkle::{MerkleAccumulator, MerkleProofStep, leaf_hash_from_row};
 use crate::provenance::checkpoint::{CheckpointedRoot, ProvenanceCheckpoint};
 use crate::types::OzKeccak256Root;
 use memmap2::MmapOptions;
@@ -255,7 +255,9 @@ pub fn keccak_merkle_root(leaves: &[String]) -> Result<OzKeccak256Root> {
             Ok(arr)
         })
         .collect::<Result<Vec<_>>>()?;
-    Ok(OzKeccak256Root::from_bytes(keccak_merkle_root_from_bytes(&leaf_bytes)))
+    Ok(OzKeccak256Root::from_bytes(keccak_merkle_root_from_bytes(
+        &leaf_bytes,
+    )))
 }
 
 /// Compute a keccak256 Merkle proof (Solidity-compatible).

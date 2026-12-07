@@ -15,7 +15,7 @@
 
 | Capability | What is guaranteed | Scope & Limitations |
 | :--- | :--- | :--- |
-| **Dataset Provenance** (`merkle.rs`, `stream.rs`) | Recomputable RFC 6962 SHA-256 Merkle roots and inclusion proofs at ~300 MiB/s with $O(\log N)$ accumulator state (~68 MB RSS) and crash-recoverable frontier checkpoints. | Proves *which* bytes were committed and *when*. Does not judge data quality on its own. |
+| **Dataset Provenance** (`merkle.rs`, `stream.rs`) | Recomputable RFC 6962 SHA-256 Merkle roots and inclusion proofs at ~445 MB/s with $O(\log N)$ accumulator state (~68 MB RSS) and crash-recoverable frontier checkpoints. | Proves *which* bytes were committed and *when*. Does not judge data quality on its own. |
 | **KNN-Shapley Valuation** (`knn.rs`, `src/dshap/knn/`) | Computes exact Shapley values (to $\sim 10^{-16}$ against brute force) for a $K$-Nearest Neighbors surrogate model in $O(M \cdot N \log N)$ time (Jia et al., 2019) across classification and continuous regression targets. | Exact for the **KNN surrogate over embeddings/features**, not for downstream neural network weight updates or RLHF training dynamics. Best suited for labeled, annotation, or preference datasets. |
 | **Copycat & Spam Filtering** (`bittensor_validator_hook.py`) | Timestamp-ordered **first-seen deduplication** (`sybil_epsilon`) zeroes exact copies and $\epsilon$-ball near-duplicates so the earliest submitter keeps 100% of the cluster score. Paired with a KNN label-consistency check for mislabeled rows. | Heavy semantic rewrites that land outside the embedding distance threshold $\epsilon$ can still evade geometric deduplication. |
 | **Validator Aggregation** (`aggregate.py`) | Coordinate-wise $\alpha$-trimmed mean across multiple validators' holdout sets, followed by Hamilton largest-remainder apportionment to $10,000\text{ bps}$. | **Reduces and bounds** the influence of a $<\alpha$ colluding minority to the spread of honest validators; does **not** make colluder influence zero when honest scores vary. Whoever chooses the holdout set $Q$ controls the valuation. |
@@ -56,12 +56,67 @@ To prevent mixing off-chain manifest roots with on-chain settlement roots, `dsha
 
 ## Benchmarks
 
-Measured via `scripts/bench_vs_python.py` and `cargo bench`:
+Measured via `scripts/bench_vs_python.py` — single machine, `--release` with
+`target-cpu=native`. Both implementations run on the same data in the same
+process, so the ratios are meaningful; the absolute times move with machine
+load, so each row shows the observed range rather than one cherry-picked run.
 
-| Workload | Pure Python | Vectorized NumPy (`dshap.knn.exact`) | `dshap-core` (Rust) | Notes |
-| :--- | :---: | :---: | :---: | :--- |
-| **1M Rows Ingestion + RFC 6962 Root (92.5 MB)** | ~30 MiB/s | — | **~300 MiB/s (9.9×)** | Multi-core Rayon (~3.8× on 1 core, ~4.9× on 2 cores). Flat ~68 MB RSS up to 10 GiB. |
-| **Exact KNN-Shapley (4,000 × 400 × 64d)** | 14.1× slower (scalar loop) | **1.0× (parity)** | **1.0× (parity)** | Both use blocked GEMM (`OpenBLAS` vs `matrixmultiply::dgemm`). Rust uses $O(N)$ per-thread scratch instead of NumPy's $O(M \cdot N)$ `argsort` matrix. |
+| Workload | Vectorized NumPy (`dshap.knn.exact`) | `dshap-core` (Rust) | Speedup (range) |
+| :--- | :---: | :---: | :---: |
+| **1M Rows Ingestion + Leaf Hash (92.5 MB)** | 1.39 s (64 MB/s) | **0.137 s (673 MB/s)** | **10.1×** (3.7–10.1×) |
+| **Exact KNN-Shapley (4,000 × 400 × 64d)** | 0.18 s | **0.019 s** | **8.2–9.7×** |
+| **Exact KNN-Shapley (25,000 × 500 × 64d)** | 1.87 s | **0.235 s** | **7.9–9.0×** |
+
+The ingestion row is I/O-bound and swings between roughly 3.7× and 10× depending
+on whether the temp file is still warm in the page cache; the 10.1× / 673 MB/s
+figure is the median of 5 interleaved cache-warm trials. For capacity planning
+use throughput (673 MB/s warm), not the ratio.
+
+All KNN-Shapley figures above are **exact** against the NumPy reference: same
+$K$-neighbour sets, ties broken by row index, and values agree to
+$\sim 10^{-7}$ absolute (the residual is the deliberate `f32` distance packing
+used for the register sort). Results are independent of thread count and are
+reproducible to $\sim 10^{-19}$ run to run — the only variation is
+floating-point reduction order inside Rayon. The speedup comes from three
+changes, not from approximation:
+
+1. **Distance matrix via `dgemm`.** Expanding
+   $\lVert q - x \rVert_2^2 = \lVert q \rVert_2^2 + \lVert x \rVert_2^2 - 2\,q^\top x$
+   turns $M \times N \times D$ scalar work into one blocked matrix multiply
+   (`matrixmultiply::dgemm`), clamped at $0$ to absorb cancellation. NumPy's
+   reference path already does this, so this step is roughly *parity*.
+2. **`O(N)` per-thread scratch instead of `O(M·N)`.** The NumPy reference
+   materialises a full $M \times N$ `argsort` matrix; the Rust kernel keeps one
+   `u64` key buffer and one accumulator per thread and reuses them across
+   queries.
+3. **Register-packed recurrence.** Each squared distance and its row index are
+   packed into one `u64` — `(f32_bits << 32) | index`. Because IEEE-754 bit
+   patterns for non-negative floats are order-isomorphic to the floats
+   themselves, a plain `u64` sort is a correct distance sort, the index half
+   gives tie-breaking for free, and the Shapley recurrence then reads one
+   contiguous `u64` array with no indirection through a separate distance vector.
+
+### A negative result we kept
+
+We also implemented an Abel-summation "tail factorization" that sorts only the
+top $L$ neighbours via Quickselect and allocates the residual uniformly over the
+unsorted tail. It looked good on paper ($O(N + L\log L)$ per query), and it does
+preserve Efficiency exactly (measured drift $\sim 10^{-16}$). Measured against
+the exact path (`scripts/bench_frontier_accuracy.py`):
+
+| $N$ | $L$ | Max abs error | Relative $L^2$ error | Efficiency drift | Time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4,000 | 128 | $5.8\times10^{-3}$ | 292% | $1.7\times10^{-16}$ | 0.020 s (exact: 0.021 s) |
+| 25,000 | 128 | $2.8\times10^{-3}$ | 188% | $1.9\times10^{-16}$ | 0.259 s (exact: 0.232 s) |
+
+Two things killed it. First, a conserved *total* is not a correct
+*distribution*: the tail's per-element Shapley values are not equal, so a uniform
+share leaves every individual value 188–292% off in relative $L^2$ terms even
+though $\sum \phi = v(D)$ holds to machine precision — a tidy illustration of
+why Efficiency alone is a weak validation criterion. Second, **sorting was never
+the bottleneck**, so it bought no speed at all. It is therefore not reachable
+from the documented API. The code survives behind an explicitly-named parameter
+so the result stays reproducible rather than becoming folklore.
 
 ---
 

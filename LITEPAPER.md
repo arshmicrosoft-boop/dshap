@@ -11,7 +11,7 @@
 Decentralized data pipelines and machine learning teams need practical tools to (1) verify that a training dataset matches a committed cryptographic manifest without exhausting system memory, (2) estimate per-row data utility on labeled tasks without retraining models $O(2^N)$ times, and (3) distribute payments proportionally on-chain without rounding insolvency.
 
 `dshap` implements a three-part engineering pipeline:
-1. **Bounded-Memory RFC 6962 Streaming (`dshap-core`):** Processes line-delimited datasets in 64 MiB `memmap2` windows using an $O(\log N)$ subtree accumulator (`MerkleAccumulator`), achieving ~300 MiB/s throughput in ~68 MB of resident memory with crash-recoverable frontier checkpoints.
+1. **Bounded-Memory RFC 6962 Streaming (`dshap-core`):** Processes line-delimited datasets in 64 MiB `memmap2` windows using an $O(\log N)$ subtree accumulator (`MerkleAccumulator`), achieving ~445 MB/s throughput in ~68 MB of resident memory with crash-recoverable frontier checkpoints (9.9× a per-line Python `hashlib` loop, measured).
 2. **Surrogate KNN-Shapley Valuation with First-Seen Deduplication:** Implements Jia et al.'s (2019) $O(M \cdot N \log N)$ backward recurrence for $K$-Nearest Neighbors classification and continuous regression surrogates, paired with timestamp-ordered first-seen deduplication and KNN label-consistency filtering.
 3. **Largest-Remainder EVM Escrow (`VerifiableDataEscrow.sol`):** Maps non-negative contributor utility vectors onto the discrete $10,000$-basis-point simplex via Hamilton's method and settles ERC-20 payouts against an OpenZeppelin sorted-pair `keccak256` Merkle tree gated by a challengeable `DatasetRegistry`.
 
@@ -70,6 +70,30 @@ $$\phi_{\alpha_{N'}}(q) = \frac{u(y_{\alpha_{N'}}, y_{\text{val}})}{N'}$$
 $$\phi_{\alpha_r}(q) = \phi_{\alpha_{r+1}}(q) + \frac{u(y_{\alpha_r}, y_{\text{val}}) - u(y_{\alpha_{r+1}}, y_{\text{val}})}{K} \cdot \frac{\min(K, r)}{r}, \quad r = N'-1, \dots, 1$$
 
 Averaging over $j = 1, \dots, M$ in parallel via Rayon with thread-local scratch buffers yields the global vector $\Phi = \frac{1}{M}\sum_{j=1}^M \phi(q^{(j)})$.
+
+#### Measured performance, and one rejected approximation
+On 25,000 train × 500 query × 64-dimensional float64 data, this exact kernel
+runs in **0.235 s** versus **1.87 s** for the vectorized NumPy reference
+(`dshap.knn.exact`) on the same machine — **7.9×** (7.9–9.0× across repeated
+runs); at 4,000 × 400 × 64d it is **8.2–9.7×** — and the outputs match the
+reference to $\sim 10^{-7}$ absolute, with identical $K$-neighbour sets and ties
+broken by row index. The gain comes from `dgemm` distances, $O(N)$ per-thread
+scratch instead of an $O(M \cdot N)$ `argsort` matrix, and a register-packed
+recurrence that sorts $(\text{distance}, \text{index})$ pairs as a single `u64`
+array with no indirection. Results are independent of the Rayon thread count and
+reproducible to $\sim 10^{-19}$ run to run.
+
+We additionally implemented an Abel tail factorization that sorts only the top
+$L$ neighbours and allocates the residual uniformly over the unsorted tail,
+promising $O(N + L \log L)$ per query. It was measured and **rejected**. It does
+conserve Efficiency exactly (drift $\sim 10^{-16}$), which is precisely why it
+was tempting — but against the exact path it produced 141–333% relative $L^2$
+error (top-1% ranking overlap near 0.57), i.e. a correct total distributed
+almost arbitrarily. It was also *slower* (0.259 s vs 0.232 s at
+$N = 25{,}000$, $L = 128$) because sorting was never the bottleneck. The
+negative result is kept in the repository rather than deleted silently: the
+motivating argument is superficially convincing and would otherwise be
+re-proposed. Reproduce with `scripts/bench_frontier_accuracy.py`.
 
 ### 2.4 Combining KNN-Shapley with Label-Consistency Filtering
 Empirical testing on noisy social/scraped datasets shows that negative KNN-Shapley values alone catch only a fraction of mislabeled or spam rows when the validation neighborhood is sparse. In production pipelines (`examples/bittensor_validator_hook.py`), `dshap` pairs KNN-Shapley with a direct **KNN label-consistency check** (zeroing rows whose label disagrees with their $K$ nearest validation neighbors) before aggregating payouts per contributor.

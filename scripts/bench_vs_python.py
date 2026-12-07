@@ -117,12 +117,12 @@ def bench_knn_shapley(
     # Zero-copy: pass NumPy arrays directly (no .tolist() Python-list conversion)
     def rust_knn() -> None:
         dshap.knn_shapley_py(
-            x_train.ravel(),    # NumPy array, zero-copy into Rust &[f64]
-            y_train,            # NumPy array
+            x_train.ravel(),
+            y_train,
             n_train,
             dim,
-            x_val.ravel(),      # NumPy array
-            y_val,              # NumPy array
+            x_val.ravel(),
+            y_val,
             n_val,
             dim,
             k,
@@ -136,7 +136,13 @@ def bench_knn_shapley(
 def bench_knn_shapley_large(
     n_train: int = 25_000, n_val: int = 500, dim: int = 64, k: int = 10
 ) -> tuple[float, float]:
-    """Benchmark at large N where O(N log N) sort dominates O(N*d) distance."""
+    """Benchmark at large N with the exact (bit-packed sort) kernel.
+
+    Note: the experimental ``frontier_l`` quickselect path is deliberately NOT
+    used here. It was measured to be slightly slower than the exact path while
+    being 143-291% off the exact values; see
+    ``scripts/bench_frontier_accuracy.py`` for that negative result.
+    """
     rng = np.random.default_rng(42)
     x_train = rng.standard_normal((n_train, dim)).astype(np.float64)
     y_train = rng.integers(0, 5, size=n_train).astype(np.int64)

@@ -49,7 +49,10 @@ fn parse_hex32(input: &str, expected_urn: &str) -> Result<[u8; 32]> {
     } else {
         trimmed
     };
-    let hex_str = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")).unwrap_or(body);
+    let hex_str = body
+        .strip_prefix("0x")
+        .or_else(|| body.strip_prefix("0X"))
+        .unwrap_or(body);
     if hex_str.len() != HEX_LEN {
         return Err(DshapCoreError::InvalidInput(format!(
             "expected {HEX_LEN} hex characters, got {}",
@@ -193,10 +196,12 @@ mod tests {
         let oz = OzKeccak256Root::from_bytes(raw);
         let zk = PoseidonBn254Root::from_bytes(raw);
         for root in [rfc.to_urn(), blake.to_urn(), oz.to_urn(), zk.to_urn()] {
-            assert!(root.starts_with("rfc6962-sha256:0x")
-                || root.starts_with("blake3:0x")
-                || root.starts_with("oz-keccak256:0x")
-                || root.starts_with("zk-poseidon:0x"));
+            assert!(
+                root.starts_with("rfc6962-sha256:0x")
+                    || root.starts_with("blake3:0x")
+                    || root.starts_with("oz-keccak256:0x")
+                    || root.starts_with("zk-poseidon:0x")
+            );
         }
         assert_eq!(Rfc6962Sha256Root::from_hex(&rfc.to_urn()).unwrap(), rfc);
         assert_eq!(Blake3ContentHash::from_hex(&blake.to_urn()).unwrap(), blake);
@@ -219,7 +224,10 @@ mod tests {
         let hex = hex::encode(raw);
         assert_eq!(Rfc6962Sha256Root::from_hex(&hex).unwrap().as_bytes(), &raw);
         let prefixed = format!("0x{hex}");
-        assert_eq!(Rfc6962Sha256Root::from_hex(&prefixed).unwrap().as_bytes(), &raw);
+        assert_eq!(
+            Rfc6962Sha256Root::from_hex(&prefixed).unwrap().as_bytes(),
+            &raw
+        );
     }
 
     #[test]

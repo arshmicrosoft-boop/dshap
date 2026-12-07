@@ -287,7 +287,9 @@ impl MerkleAccumulator {
                     "checkpoint peak size {size} is not a power of two"
                 )));
             }
-            if let Some(prev) = previous && *size >= prev {
+            if let Some(prev) = previous
+                && *size >= prev
+            {
                 return Err(DshapCoreError::Merkle(format!(
                     "checkpoint peaks must be strictly decreasing, got {size} after {prev}"
                 )));

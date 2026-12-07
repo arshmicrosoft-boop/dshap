@@ -20,7 +20,10 @@ use std::path::Path;
 /// Every payout entry must carry a real contributor address — `"row-000000"`
 /// placeholders are rejected because they cannot be claimed on-chain.
 fn parse_eth_address(s: &str) -> Result<String> {
-    let clean = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let clean = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if clean.len() != 40 {
         return Err(DshapCoreError::InvalidInput(format!(
             "address {s:?} must be 20 bytes (40 hex characters)"
@@ -202,8 +205,7 @@ pub fn build_escrow_plan(
     let token = parse_eth_address(token)?;
 
     // Manifest's committed dataset root (RFC 6962 SHA-256).
-    let data_merkle_root =
-        Rfc6962Sha256Root::from_hex(&manifest.data.merkle_root)?;
+    let data_merkle_root = Rfc6962Sha256Root::from_hex(&manifest.data.merkle_root)?;
 
     // Build payout entries from values rows, sorted by row_id for determinism.
     // Every row must provide a real contributor address — no placeholders.
@@ -211,16 +213,11 @@ pub fn build_escrow_plan(
         .rows
         .iter()
         .map(|row| {
-            let contributor =
-                parse_eth_address(&row.contributor.clone().unwrap_or_default())?;
+            let contributor = parse_eth_address(&row.contributor.clone().unwrap_or_default())?;
             // Phi -> basis points: proportional share of the positive phi.
             let phi = row.phi;
             let bps = if phi > 0.0 {
-                let total_positive: f64 = values
-                    .rows
-                    .iter()
-                    .map(|r| r.phi.max(0.0))
-                    .sum();
+                let total_positive: f64 = values.rows.iter().map(|r| r.phi.max(0.0)).sum();
                 if total_positive > 0.0 {
                     (phi / total_positive * 10_000.0).round() as u128
                 } else {
