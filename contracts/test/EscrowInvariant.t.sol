@@ -106,7 +106,7 @@ contract EscrowInvariantTest is Test {
             leaves[i] = OzMerkle.computeLeaf(i, accounts[i], bpsValues[i]);
         }
 
-        registry = new DatasetRegistry(1 days, 0.1 ether, address(this));
+        registry = new DatasetRegistry(1 days, 0.1 ether, address(this), address(this));
         // Use an EOA submitter: finalizeDataset refunds the bond via
         // .call{value}, which reverts on a contract without receive()/fallback.
         address submitter = address(0x1234);

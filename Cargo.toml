@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/dshap-core",
     "crates/dshap-python",
+    "crates/dshap-stylus",
 ]
 
 [workspace.package]
@@ -19,6 +20,7 @@ serde_json = "1.0"
 ndarray = "0.16"
 thiserror = "2.0"
 pyo3 = { version = "0.23", features = ["extension-module"] }
+alloy-primitives = { version = "0.4", default-features = false, features = ["std"] }
 [profile.release]
 opt-level = 3
 lto = true

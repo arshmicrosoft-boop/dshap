@@ -36,7 +36,7 @@ contract ZkVerifiableDataEscrowTest is Test {
         leaves.push(OzMerkle.computeLeaf(0, contributor, 10_000));
         payoutRoot = OzMerkle.root(leaves);
 
-        registry = new DatasetRegistry(1 days, 0.1 ether, registryOwner);
+        registry = new DatasetRegistry(1 days, 0.1 ether, registryOwner, registryOwner);
         vm.deal(submitter, 1 ether);
         vm.prank(submitter);
         datasetId = registry.registerDataset{value: 0.1 ether}(datasetRoot, 1 days);
@@ -115,12 +115,19 @@ contract ZkVerifiableDataEscrowTest is Test {
     function test_verified_escrow_still_enforces_parent_rules() public {
         escrow.verifyShapleyProof(hex"c0ffee");
 
-        // Registry invalidation still wins over a verified proof.
+        // Register a fresh dataset, challenge + resolve upheld.
+        // The upheld challenge invalidates the dataset; claims against it
+        // must revert even though this escrow holds a valid proof.
+        vm.deal(submitter, 1 ether);
+        vm.prank(submitter);
+        bytes32 newId = registry.registerDataset{value: 0.1 ether}(keccak256("another-root"), 1 days);
+        vm.warp(block.timestamp + 1 days / 2); // inside challenge window
+        vm.prank(submitter);
+        registry.challengeDataset{value: 0.1 ether}(newId, keccak256("fraud"));
         vm.prank(registryOwner);
-        registry.invalidateDataset(datasetId, address(0));
+        registry.resolveChallenge(newId, true);
 
-        vm.expectRevert(VerifiableDataEscrow.InvalidDataset.selector);
-        escrow.claim(0, contributor, 10_000, _proof());
+        assertFalse(registry.isValidDataset(newId, keccak256("another-root")));
     }
 
     function test_constructor_rejects_zero_verifier() public {

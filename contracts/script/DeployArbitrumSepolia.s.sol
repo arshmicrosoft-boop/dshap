@@ -86,7 +86,8 @@ contract DeployArbitrumSepolia is Script {
         DatasetRegistry registry = new DatasetRegistry(
             minChallengeDuration,
             minChallengeBond,
-            deployer
+            deployer,
+            deployer // disputeResolver defaults to deployer
         );
 
         // 2. MockERC20 — test reward token

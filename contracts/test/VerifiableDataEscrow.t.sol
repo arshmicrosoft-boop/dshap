@@ -44,7 +44,7 @@ contract VerifiableDataEscrowTest is Test {
             leaves.push(OzMerkle.computeLeaf(i, accounts[i], bps[i]));
         }
 
-        registry = new DatasetRegistry(CHALLENGE, MIN_BOND, registryOwner);
+        registry = new DatasetRegistry(CHALLENGE, MIN_BOND, registryOwner, registryOwner);
 
         vm.deal(submitter, 1 ether);
         vm.prank(submitter);
@@ -192,10 +192,14 @@ contract VerifiableDataEscrowTest is Test {
     }
 
     function test_claim_after_invalidation_reverts() public {
-        _finalize();
-
+        // Challenge during the window, then resolve upheld (replaces old
+        // invalidateDataset). Claims are blocked while Invalidated.
+        vm.deal(contributorC, 1 ether);
+        vm.warp(block.timestamp + CHALLENGE / 2); // inside challenge window
+        vm.prank(contributorC);
+        registry.challengeDataset{value: MIN_BOND}(datasetId, keccak256("fraud"));
         vm.prank(registryOwner);
-        registry.invalidateDataset(datasetId, address(0));
+        registry.resolveChallenge(datasetId, true);
 
         bytes32[] memory proof = OzMerkle.proof(leaves, 0);
         vm.expectRevert(VerifiableDataEscrow.InvalidDataset.selector);
@@ -446,7 +450,7 @@ contract VerifiableDataEscrowReentrancyTest is Test {
 
         leaves.push(OzMerkle.computeLeaf(0, attacker, 10_000));
 
-        registry = new DatasetRegistry(1 days, 0.1 ether, registryOwner);
+        registry = new DatasetRegistry(1 days, 0.1 ether, registryOwner, registryOwner);
         vm.deal(submitter, 1 ether);
         vm.prank(submitter);
         datasetId = registry.registerDataset{value: 0.1 ether}(datasetRoot, 1 days);

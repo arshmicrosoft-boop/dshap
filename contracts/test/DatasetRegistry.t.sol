@@ -14,20 +14,33 @@ contract DatasetRegistryTest is Test {
         uint256 challengeDeadline,
         uint256 bondAmount
     );
+    event DatasetChallenged(
+        bytes32 indexed datasetId,
+        address indexed challenger,
+        bytes32 reason,
+        uint256 challengeDeadline
+    );
+    event DatasetResolved(
+        bytes32 indexed datasetId,
+        address indexed resolver,
+        bool indexed upheld
+    );
 
     DatasetRegistry internal registry;
 
     address internal owner = address(0xA11CE);
     address internal submitter = address(0xB0B);
-    address internal otherSubmitter = address(0xCAFE);
+    address internal challenger = address(0xCAFE);
+    address internal otherSubmitter = address(0xD0D);
 
     bytes32 internal constant ROOT = keccak256("dataset-root");
     uint256 internal constant MIN_DURATION = 1 days;
     uint256 internal constant MIN_BOND = 0.1 ether;
 
     function setUp() public {
-        registry = new DatasetRegistry(MIN_DURATION, MIN_BOND, owner);
+        registry = new DatasetRegistry(MIN_DURATION, MIN_BOND, owner, owner);
         vm.deal(submitter, 10 ether);
+        vm.deal(challenger, 10 ether);
         vm.deal(otherSubmitter, 10 ether);
     }
 
@@ -40,6 +53,15 @@ contract DatasetRegistryTest is Test {
         id = _register(as_);
         vm.warp(block.timestamp + MIN_DURATION);
         registry.finalizeDataset(id);
+    }
+
+    /// Register, open a bonded challenge, and return the dataset id.
+    /// The challenger posts `minChallengeBond` during the open window.
+    function _registerAndChallenge(address as_, address ch_) internal returns (bytes32 id) {
+        id = _register(as_);
+        vm.warp(block.timestamp + MIN_DURATION / 2); // inside the window
+        vm.prank(ch_);
+        registry.challengeDataset{value: MIN_BOND}(id, keccak256("fraud"));
     }
 
     // ---------------------------------------------------------------- register
@@ -62,8 +84,9 @@ contract DatasetRegistryTest is Test {
             uint256 registeredAt,
             uint256 deadline,
             uint256 bond,
-            bool invalidated,
-            bool finalized
+            DatasetRegistry.RecordState state,
+            address ch,
+            uint256 challengerBond
         ) = registry.datasets(id);
 
         assertEq(root, ROOT);
@@ -71,8 +94,9 @@ contract DatasetRegistryTest is Test {
         assertEq(registeredAt, block.timestamp);
         assertEq(deadline, block.timestamp + MIN_DURATION);
         assertEq(bond, MIN_BOND);
-        assertFalse(invalidated);
-        assertFalse(finalized);
+        assertTrue(uint8(state) == uint8(DatasetRegistry.RecordState.Registered));
+        assertEq(address(0), ch);
+        assertEq(0, challengerBond);
         assertEq(address(registry).balance, MIN_BOND);
     }
 
@@ -132,9 +156,22 @@ contract DatasetRegistryTest is Test {
         registry.finalizeDataset(id);
 
         assertEq(submitter.balance, before + MIN_BOND);
-        (, , , , uint256 bond, , bool finalized) = registry.datasets(id);
+        (
+            bytes32 root,
+            address sub,
+            uint256 registeredAt,
+            uint256 deadline,
+            uint256 bond,
+            DatasetRegistry.RecordState state,
+            address ch,
+            uint256 challengerBond
+        ) = registry.datasets(id);
+        assertEq(root, ROOT);
+        assertEq(sub, submitter);
         assertEq(bond, 0);
-        assertTrue(finalized);
+        assertTrue(uint8(state) == uint8(DatasetRegistry.RecordState.Finalized));
+        assertEq(address(0), ch);
+        assertEq(0, challengerBond);
     }
 
     function test_finalize_twice_reverts() public {
@@ -148,11 +185,144 @@ contract DatasetRegistryTest is Test {
         registry.finalizeDataset(keccak256("nope"));
     }
 
+    // ------------------------------------------------------------- challenge
+
+    function test_challenge_posts_counter_bond_and_sets_challenged() public {
+        bytes32 id = _register(submitter);
+        uint256 before = challenger.balance;
+
+        vm.warp(block.timestamp + MIN_DURATION / 2); // inside the window
+
+        vm.expectEmit(true, true, false, false);
+        emit DatasetChallenged(
+            id,
+            challenger,
+            keccak256("fraud"),
+            block.timestamp + MIN_DURATION
+        );
+
+        vm.prank(challenger);
+        registry.challengeDataset{value: MIN_BOND}(id, keccak256("fraud"));
+
+        assertEq(challenger.balance, before - MIN_BOND);
+        (
+            bytes32 root,
+            address sub,
+            uint256 registeredAt,
+            uint256 deadline,
+            uint256 bond,
+            DatasetRegistry.RecordState state,
+            address ch,
+            uint256 challengerBond
+        ) = registry.datasets(id);
+        assertEq(root, ROOT);
+        assertEq(sub, submitter);
+        assertEq(bond, MIN_BOND);
+        assertTrue(uint8(state) == uint8(DatasetRegistry.RecordState.Challenged));
+        assertEq(challenger, ch);
+        assertEq(challengerBond, MIN_BOND);
+    }
+
+    function test_challenge_after_window_closed_reverts() public {
+        bytes32 id = _register(submitter);
+        // Warp past the full challenge window
+        vm.warp(block.timestamp + MIN_DURATION + 1);
+
+        vm.expectRevert(DatasetRegistry.ChallengeWindowClosed.selector);
+        vm.prank(challenger);
+        registry.challengeDataset{value: MIN_BOND}(id, keccak256("fraud"));
+    }
+
+    function test_challenge_twice_reverts() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+
+        vm.expectRevert(DatasetRegistry.AlreadyChallenged.selector);
+        vm.prank(otherSubmitter);
+        registry.challengeDataset{value: MIN_BOND}(id, keccak256("fraud2"));
+    }
+
+    function test_challenge_requires_exact_bond() public {
+        bytes32 id = _register(submitter);
+        vm.warp(block.timestamp + MIN_DURATION / 2);
+
+        vm.expectRevert(DatasetRegistry.InsufficientBond.selector);
+        vm.prank(challenger);
+        registry.challengeDataset{value: MIN_BOND - 1}(id, keccak256("fraud"));
+    }
+
+    // ------------------------------------------------------------- resolve
+
+    function test_resolve_upheld_forfeits_submitter_bond_to_challenger() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+        uint256 before = challenger.balance;
+
+        vm.prank(owner);
+        registry.resolveChallenge(id, true);
+
+        assertEq(challenger.balance, before + 2 * MIN_BOND);
+        assertFalse(registry.isValidDataset(id, ROOT));
+
+        (
+            bytes32 root,
+            address sub,
+            uint256 registeredAt,
+            uint256 deadline,
+            uint256 bond,
+            DatasetRegistry.RecordState state,
+            address ch,
+            uint256 challengerBond
+        ) = registry.datasets(id);
+        assertTrue(uint8(state) == uint8(DatasetRegistry.RecordState.Invalidated));
+        assertEq(bond, 0);
+        assertEq(challengerBond, 0);
+    }
+
+    function test_resolve_rejected_forfeits_challenger_bond_to_submitter() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+        uint256 before = submitter.balance;
+
+        vm.prank(owner);
+        registry.resolveChallenge(id, false);
+
+        assertEq(submitter.balance, before + 2 * MIN_BOND);
+        assertTrue(registry.isValidDataset(id, ROOT));
+
+        (
+            bytes32 root,
+            address sub,
+            uint256 registeredAt,
+            uint256 deadline,
+            uint256 bond,
+            DatasetRegistry.RecordState state,
+            address ch,
+            uint256 challengerBond
+        ) = registry.datasets(id);
+        assertTrue(uint8(state) == uint8(DatasetRegistry.RecordState.Finalized));
+        assertEq(bond, 0); // submitter's bond refunded (set to 0 after payout)
+        assertEq(challengerBond, 0); // challenger's bond forfeited
+    }
+
+    function test_resolve_only_resolver() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+
+        vm.prank(otherSubmitter);
+        vm.expectRevert(DatasetRegistry.OnlyResolver.selector);
+        registry.resolveChallenge(id, true);
+    }
+
+    function test_resolve_twice_reverts() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+
+        vm.startPrank(owner);
+        registry.resolveChallenge(id, true);
+        vm.expectRevert(DatasetRegistry.NotChallenged.selector);
+        registry.resolveChallenge(id, true);
+        vm.stopPrank();
+    }
+
     // ------------------------------------------------------------- isValidDataset
 
-    /// Regression: the first draft of `isValidDataset` returned true for a
-    /// registered-but-unfinalized root, which would have let an escrow pay out
-    /// while the challenge window was still open. Finalization is mandatory.
+    /// Regression: claims must not be allowed during the challenge window.
     function test_isValidDataset_false_before_finalization() public {
         bytes32 id = _register(submitter);
         assertFalse(
@@ -165,6 +335,12 @@ contract DatasetRegistryTest is Test {
         assertTrue(registry.isValidDataset(id, ROOT));
     }
 
+    /// While challenged, claims are blocked until resolution.
+    function test_isValidDataset_false_while_challenged() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+        assertFalse(registry.isValidDataset(id, ROOT));
+    }
+
     function test_isValidDataset_false_for_root_mismatch() public {
         bytes32 id = _registerAndFinalize(submitter);
         assertFalse(registry.isValidDataset(id, keccak256("other-root")));
@@ -174,82 +350,19 @@ contract DatasetRegistryTest is Test {
         assertFalse(registry.isValidDataset(keccak256("unknown"), ROOT));
     }
 
-    function test_isValidDataset_false_after_invalidation() public {
-        bytes32 id = _registerAndFinalize(submitter);
-        assertTrue(registry.isValidDataset(id, ROOT));
+    /// Upheld challenge invalidates: claims blocked permanently.
+    function test_isValidDataset_false_after_upheld_challenge() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+        // Challenged (not finalized) → claims already blocked
+        assertFalse(registry.isValidDataset(id, ROOT));
 
         vm.prank(owner);
-        registry.invalidateDataset(id, address(0));
+        registry.resolveChallenge(id, true);
 
         assertFalse(registry.isValidDataset(id, ROOT));
     }
 
-    // ------------------------------------------------------------- invalidate
-
-    function test_invalidate_forfeits_bond_to_recipient() public {
-        bytes32 id = _register(submitter);
-        address victim = address(0xD00D);
-
-        vm.prank(owner);
-        registry.invalidateDataset(id, victim);
-
-        assertEq(victim.balance, MIN_BOND);
-        (, , , , uint256 bond, bool invalidated, ) = registry.datasets(id);
-        assertEq(bond, 0);
-        assertTrue(invalidated);
-    }
-
-    function test_invalidate_defaults_bond_recipient_to_owner() public {
-        bytes32 id = _register(submitter);
-
-        vm.prank(owner);
-        registry.invalidateDataset(id, address(0));
-
-        assertEq(owner.balance, MIN_BOND);
-    }
-
-    function test_invalidate_only_owner() public {
-        bytes32 id = _register(submitter);
-
-        vm.prank(submitter);
-        vm.expectRevert();
-        registry.invalidateDataset(id, submitter);
-    }
-
-    function test_invalidate_twice_reverts() public {
-        bytes32 id = _register(submitter);
-
-        vm.startPrank(owner);
-        registry.invalidateDataset(id, address(0));
-        vm.expectRevert(DatasetRegistry.AlreadyInvalidated.selector);
-        registry.invalidateDataset(id, address(0));
-        vm.stopPrank();
-    }
-
-    function test_invalidate_works_after_finalization() public {
-        // Fraud discovered after payout must still be able to stop claims.
-        bytes32 id = _registerAndFinalize(submitter);
-
-        vm.prank(owner);
-        registry.invalidateDataset(id, address(0));
-
-        assertFalse(registry.isValidDataset(id, ROOT));
-        vm.expectRevert(DatasetRegistry.AlreadyInvalidated.selector);
-        registry.finalizeDataset(id);
-    }
-
-    function test_cannot_finalize_invalidated_registration() public {
-        bytes32 id = _register(submitter);
-
-        vm.prank(owner);
-        registry.invalidateDataset(id, address(0));
-
-        vm.warp(block.timestamp + MIN_DURATION);
-        vm.expectRevert(DatasetRegistry.AlreadyInvalidated.selector);
-        registry.finalizeDataset(id);
-    }
-
-    // ------------------------------------------------------------------ fuzz
+    // ------------------------------------------------------------- fuzz
 
     function testFuzz_validity_requires_finalize_and_matching_root(
         bytes32 root,

@@ -6,59 +6,57 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 
 /**
  * @title DatasetRegistry
- * @notice Append-only registry of dataset roots with a bonded, time-boxed
+ * @notice Append-only registry of dataset roots with a bonded, two-step
  *         challenge window.
  *
  * @dev Lifecycle of a registration:
  *
  *    registerDataset{value: bond}(root, challengeDuration)
- *        -> state: registered, NOT finalized. Claims are blocked.
- *    [challenge window elapses with no invalidation]
- *    finalizeDataset(datasetId)
- *        -> state: finalized. Bond refunded to the submitter. Claims allowed.
- *    invalidateDataset(datasetId, recipient)          (owner only)
- *        -> state: invalidated. Bond forfeited. Claims blocked permanently.
+ *        -> state: Registered, challenge window open. Claims blocked.
+ *    [challenge window elapses]
+ *    finalizeDataset(datasetId)              (anyone)
+ *        -> state: Finalized. Bond refunded to submitter. Claims allowed.
+ *    challengeDataset(datasetId, reason)     (anyone, posts counter-bond)
+ *        -> state: Challenged. Challenger's bond escrowed.
+ *    resolveChallenge(datasetId, upheld)     (disputeResolver)
+ *        -> upheld:   state Invalidated. Submitter's bond forfeited to challenger.
+ *        -> rejected: state Finalized.   Challenger's bond forfeited to submitter.
  *
- *   A root is payable **only** when `finalized && !invalidated`. Anything else
- *   returns false from `isValidDataset`, which is what the escrow gates on.
+ * A root is payable **only** when `finalized && !invalidated && !challenged`.
+ * Anything else returns false from `isValidDataset`, which is what the escrow
+ * gates on.
  *
  * ## What this contract does and does not do
  *
- * - It does collect a bonded challenge deposit (`minChallengeBond`) and does
- *   enforce a minimum dispute window (`minChallengeDuration`). The bond is
- *   refunded on finalization and forfeited on invalidation, so a spammer pays a
- *   real cost per abandoned registration.
- * - Adjudication is **centralized**: `invalidateDataset` is `onlyOwner`. This
- *   contract is *not* a decentralized dispute court and the docs must not imply
- *   that it is. It is a timelock + skin-in-the-game gate that makes the cheap
- *   attacks (register-and-run, front-run a settlement) uneconomic and leaves
- *   the expensive attack (a malicious owner) visible and attributable.
- * - Roots are immutable per registration. There is no `updateRoot`: a mutable
- *   root would let one key silently change what an already-funded escrow pays
- *   out against. A corrected dataset must be registered as a new record.
+ * - It collects a bonded challenge deposit (`minChallengeBond`) at registration
+ *   and a matching counter-bond from any challenger. Bonds are skin in the game:
+ *   refunded on finalization, forfeited to the prevailing party on dispute.
+ * - Adjudication is delegated to a configurable `disputeResolver` (defaulting
+ *   to the owner). This is *not* a fully decentralized dispute court; it is a
+ *   timelock + two-party bond gate that prevents a single key from silently
+ *   rugging submitters or challengers without an on-chain challenge record.
+ * - Roots are immutable per registration. A corrected dataset must be registered
+ *   as a new record.
  */
 contract DatasetRegistry is Ownable, ReentrancyGuard {
+    enum RecordState { Registered, Challenged, Finalized, Invalidated }
+
     struct DatasetRecord {
         bytes32 root;
         address submitter;
         uint256 registeredAt;
         uint256 challengeDeadline;
         uint256 bondAmount;
-        bool invalidated;
-        bool finalized;
+        RecordState state;
+        address challenger;
+        uint256 challengerBond;
     }
 
-    /// @notice Minimum challenge window a submitter must offer. Immutable.
     uint256 public immutable minChallengeDuration;
-    /// @notice Minimum ETH bond required to register. Immutable.
     uint256 public immutable minChallengeBond;
+    address public immutable disputeResolver;
 
     mapping(bytes32 => DatasetRecord) public datasets;
-
-    /// @dev Blocks re-registering the exact same (root, submitter) pair. Without
-    ///      this a submitter could register a root, wait out the window, take
-    ///      the bond refund, and repeat forever at gas cost only — unbounded
-    ///      registry growth and an unbounded pile of "valid" ids for one root.
     mapping(bytes32 => mapping(address => bool)) private _rootSeenForSubmitter;
 
     event DatasetRegistered(
@@ -67,6 +65,17 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
         address indexed submitter,
         uint256 challengeDeadline,
         uint256 bondAmount
+    );
+    event DatasetChallenged(
+        bytes32 indexed datasetId,
+        address indexed challenger,
+        bytes32 reason,
+        uint256 challengeDeadline
+    );
+    event DatasetResolved(
+        bytes32 indexed datasetId,
+        address indexed resolver,
+        bool indexed upheld
     );
     event DatasetFinalized(bytes32 indexed datasetId, address indexed finalizer);
     event DatasetInvalidated(
@@ -85,30 +94,30 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     error ChallengeWindowActive();
     error AlreadyFinalized();
     error AlreadyInvalidated();
+    error AlreadyChallenged();
+    error ChallengeWindowClosed();
+    error NotChallenged();
+    error OnlyResolver();
     error TransferFailed();
     error ZeroAddress();
 
     constructor(
         uint256 _minChallengeDuration,
         uint256 _minChallengeBond,
-        address initialOwner
+        address initialOwner,
+        address _disputeResolver
     ) Ownable(initialOwner) {
         if (initialOwner == address(0)) revert ZeroAddress();
+        disputeResolver = _disputeResolver == address(0) ? owner() : _disputeResolver;
+        if (disputeResolver == address(0)) revert ZeroAddress();
         minChallengeDuration = _minChallengeDuration;
         minChallengeBond = _minChallengeBond;
     }
 
     /**
      * @notice Register a dataset root, posting `msg.value` as a challenge bond.
-     * @param root               Keccak payout root produced by the Rust bridge.
-     * @param challengeDuration  Seconds the root must survive before it can be
-     *                           finalized. Must be >= `minChallengeDuration`.
-     * @return datasetId         Identifier to pass to `VerifiableDataEscrow`.
-     *
-     * @dev `datasetId` binds (root, submitter, timestamp), so two parties
-     *      claiming the same root get distinct ids and neither can squat the
-     *      other's settlement. The escrow also pins `root`, so an unrelated
-     *      registration of the same bytes cannot redirect this escrow's funds.
+     * @dev `datasetId` binds (root, submitter, timestamp). Roots are immutable
+     *      per registration.
      */
     function registerDataset(
         bytes32 root,
@@ -130,8 +139,9 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
             registeredAt: block.timestamp,
             challengeDeadline: deadline,
             bondAmount: msg.value,
-            invalidated: false,
-            finalized: false
+            state: RecordState.Registered,
+            challenger: address(0),
+            challengerBond: 0
         });
         _rootSeenForSubmitter[root][msg.sender] = true;
 
@@ -139,22 +149,41 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     }
 
     /**
-     * @notice Finalize a registration once its challenge window has elapsed
-     *         without an upheld dispute. Refunds the bond. Callable by anyone:
-     *         finalization is a public good, not a privilege, so a settlement
-     *         never depends on the submitter being online.
+     * @notice Open a bonded challenge against a registration during its window.
+     * @dev Posts a counter-bond equal to `minChallengeBond`. If no challenge is
+     *      opened before the deadline, anyone may `finalizeDataset`. If a
+     *      challenge is opened, only `disputeResolver` may `resolveChallenge`.
+     */
+    function challengeDataset(bytes32 datasetId, bytes32 reason)
+        external payable nonReentrant
+    {
+        DatasetRecord storage record = datasets[datasetId];
+        if (record.registeredAt == 0) revert DatasetNotFound();
+        if (record.state != RecordState.Registered) revert AlreadyChallenged();
+        if (block.timestamp > record.challengeDeadline) revert ChallengeWindowClosed();
+        if (msg.value != minChallengeBond) revert InsufficientBond();
+
+        record.state = RecordState.Challenged;
+        record.challenger = msg.sender;
+        record.challengerBond = msg.value;
+        record.challengeDeadline = block.timestamp + minChallengeDuration;
+
+        emit DatasetChallenged(datasetId, msg.sender, reason, record.challengeDeadline);
+    }
+
+    /**
+     * @notice Finalize an unchallenged registration once its window has elapsed.
+     * @dev Public good: callable by anyone. Refunds the submitter's bond.
      */
     function finalizeDataset(bytes32 datasetId) external nonReentrant {
         DatasetRecord storage record = datasets[datasetId];
         if (record.registeredAt == 0) revert DatasetNotFound();
-        if (record.invalidated) revert AlreadyInvalidated();
-        if (record.finalized) revert AlreadyFinalized();
+        if (record.state != RecordState.Registered) revert AlreadyFinalized();
         if (block.timestamp < record.challengeDeadline) revert ChallengeWindowActive();
 
-        record.finalized = true;
+        record.state = RecordState.Finalized;
         emit DatasetFinalized(datasetId, msg.sender);
 
-        // CEI: state is already final before the external call.
         uint256 bond = record.bondAmount;
         if (bond != 0) {
             record.bondAmount = 0;
@@ -166,37 +195,75 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     }
 
     /**
-     * @notice Invalidate a fraudulent registration and forfeit its bond.
-     * @dev Owner-only adjudication. Also works on an already-finalized record:
-     *      fraud discovered after payout must be able to stop further claims.
-     *      `bondRecipient == address(0)` sends the forfeited bond to `owner()`.
+     * @notice Resolve an open challenge (disputeResolver only).
+     * @param upheld If true, the challenge is upheld: the submitter's bond is
+     *               forfeited to the challenger and the dataset is invalidated.
+     *               If false, the challenge is rejected: the challenger's bond
+     *               is forfeited to the submitter and the dataset is finalized.
      */
-    function invalidateDataset(
-        bytes32 datasetId,
-        address bondRecipient
-    ) external onlyOwner nonReentrant {
+    function resolveChallenge(bytes32 datasetId, bool upheld)
+        external nonReentrant
+    {
+        if (msg.sender != disputeResolver) revert OnlyResolver();
+
         DatasetRecord storage record = datasets[datasetId];
         if (record.registeredAt == 0) revert DatasetNotFound();
-        if (record.invalidated) revert AlreadyInvalidated();
+        if (record.state != RecordState.Challenged) revert NotChallenged();
 
-        record.invalidated = true;
+        if (upheld) {
+            record.state = RecordState.Invalidated;
+            emit DatasetResolved(datasetId, msg.sender, true);
 
-        address recipient = bondRecipient == address(0) ? owner() : bondRecipient;
-        emit DatasetInvalidated(datasetId, msg.sender, recipient);
+            // Submitter's bond is forfeited to the challenger.
+            uint256 submitterBond = record.bondAmount;
+            if (submitterBond != 0) {
+                record.bondAmount = 0;
+                address challenger = record.challenger;
+                (bool ok, ) = payable(challenger).call{value: submitterBond}("");
+                if (!ok) revert TransferFailed();
+                emit BondForfeited(datasetId, challenger, submitterBond);
+            }
 
-        uint256 bond = record.bondAmount;
-        if (bond != 0) {
-            record.bondAmount = 0;
-            (bool ok, ) = payable(recipient).call{value: bond}("");
-            if (!ok) revert TransferFailed();
-            emit BondForfeited(datasetId, recipient, bond);
+            // Challenger's own bond is refunded (they were right).
+            uint256 challengerBond = record.challengerBond;
+            if (challengerBond != 0) {
+                record.challengerBond = 0;
+                address challenger = record.challenger;
+                (bool ok, ) = payable(challenger).call{value: challengerBond}("");
+                if (!ok) revert TransferFailed();
+            }
+        } else {
+            record.state = RecordState.Finalized;
+            record.challengeDeadline = 0;
+            emit DatasetResolved(datasetId, msg.sender, false);
+
+            // Challenger's bond is forfeited to the submitter (they were wrong).
+            uint256 challengerBond = record.challengerBond;
+            if (challengerBond != 0) {
+                record.challengerBond = 0;
+                address submitter = record.submitter;
+                (bool ok, ) = payable(submitter).call{value: challengerBond}("");
+                if (!ok) revert TransferFailed();
+                emit BondForfeited(datasetId, submitter, challengerBond);
+            }
+
+            // Submitter's own bond is refunded.
+            uint256 submitterBond = record.bondAmount;
+            if (submitterBond != 0) {
+                record.bondAmount = 0;
+                address submitter = record.submitter;
+                (bool ok, ) = payable(submitter).call{value: submitterBond}("");
+                if (!ok) revert TransferFailed();
+                emit BondRefunded(datasetId, submitter, submitterBond);
+            }
         }
     }
 
     /**
      * @notice Gate used by `VerifiableDataEscrow.claim`.
-     * @return True iff the record exists, is finalized, is not invalidated, and
-     *         its committed root matches `expectedRoot`.
+     * @return True iff the record exists, is finalized, is not invalidated, is
+     *         not under an active challenge, and its committed root matches
+     *         `expectedRoot`.
      */
     function isValidDataset(
         bytes32 datasetId,
@@ -204,9 +271,14 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     ) public view returns (bool) {
         DatasetRecord storage record = datasets[datasetId];
         return
-            record.registeredAt != 0 &&
-            record.finalized &&
-            !record.invalidated &&
+            record.state == RecordState.Finalized &&
             record.root == expectedRoot;
+    }
+
+    /**
+     * @notice Administrative accessor for the dispute resolver.
+     */
+    function getDisputeResolver() external view returns (address) {
+        return disputeResolver;
     }
 }

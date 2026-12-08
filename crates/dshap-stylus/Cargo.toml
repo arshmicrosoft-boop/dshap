@@ -1,0 +1,19 @@
+[package]
+name = "dshap-stylus"
+version = "0.1.0"
+edition = "2024"
+description = "Arbitrum Stylus WASM verification primitives for dshap: RFC 6962 Merkle proofs and Hamilton 10,000 bps apportionment"
+
+[dependencies]
+sha2 = { version = "0.10", default-features = false }
+alloy-primitives = { version = "0.4", default-features = false, features = ["std"] }
+# Enable with --features stylus-sdk to expose #[external] entrypoints
+# for Arbitrum Stylus. Pin to the stylus-sdk-rs release you target.
+stylus-sdk = { version = "0.4", optional = true }
+
+[features]
+default = []
+stylus-sdk = ["dep:stylus-sdk"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]

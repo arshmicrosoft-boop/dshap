@@ -31,7 +31,7 @@ contract DeployRegistry is Script {
         address deployer = vm.addr(deployerPrivateKey);
 
         vm.startBroadcast(deployerPrivateKey);
-        registry = new DatasetRegistry(minChallengeDuration, minChallengeBond, deployer);
+        registry = new DatasetRegistry(minChallengeDuration, minChallengeBond, deployer, deployer);
         vm.stopBroadcast();
 
         console2.log("Deployer:", deployer);
