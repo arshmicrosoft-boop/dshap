@@ -50,6 +50,7 @@ fn test_efficiency_invariant() {
         None,
         None,
         0,
+        None,
     )
     .unwrap();
 
@@ -102,6 +103,7 @@ fn test_symmetric_players_invariant() {
         None,
         None,
         0,
+        None,
     )
     .unwrap();
 
@@ -149,6 +151,7 @@ fn test_knn_monotonicity_invariant() {
         None,
         None,
         0,
+        None,
     )
     .unwrap();
 

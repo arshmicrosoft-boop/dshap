@@ -232,6 +232,45 @@ def _labels(array: npt.ArrayLike, name: str) -> npt.NDArray[np.int64]:
     return value.astype(np.int64, copy=False)
 
 
+def _apply_score_clamp(
+    phi: npt.NDArray[np.float64], score_clamp: float | None
+) -> npt.NDArray[np.float64]:
+    """Reject results where any single row's Shapley value exceeds
+    ``score_clamp * median(phi)``.
+
+    A row contributing more than ``score_clamp`` times the median Shapley
+    value is almost always poisoned data or label leakage, not genuine
+    utility. Rejecting early prevents publishing a fake LARP result.
+
+    Args:
+        phi: Averaged Shapley values per training row.
+        score_clamp: Maximum allowed ratio of max(phi) to median(phi).
+            ``None`` disables the check.
+
+    Returns:
+        ``phi`` unchanged if the clamp passes.
+
+    Raises:
+        KNNShapleyError: If ``max(phi) > score_clamp * median(phi)``.
+    """
+    if score_clamp is None:
+        return phi
+    if score_clamp <= 0.0:
+        raise KNNShapleyError(f"score_clamp must be positive, got {score_clamp}")
+    if phi.size == 0:
+        return phi
+    median_phi = float(np.median(phi))
+    max_phi = float(np.max(phi))
+    if median_phi > 0.0 and max_phi > score_clamp * median_phi:
+        raise KNNShapleyError(
+            f"score_clamp violated: max(phi)={max_phi:.6f} exceeds "
+            f"{score_clamp}x median(phi)={median_phi:.6f}. "
+            f"Single-row dominance indicates poisoned data or label leakage; "
+            f"rejecting rather than publishing a fake result."
+        )
+    return phi
+
+
 def knn_ratio_vector(n: int, k: int) -> npt.NDArray[np.float64]:
     """Return ``min(K, i) / i / K`` for ``i = 1 .. n-1``.
 
@@ -294,6 +333,7 @@ def knn_shapley(
     seed: int = 0,
     utility: Utility = "discrete",
     sybil_epsilon: float | None = None,
+    score_clamp: float | None = None,
 ) -> KNNShapleyResult:
     """Compute exact KNN-Shapley values for every training row.
 
@@ -326,12 +366,18 @@ def knn_shapley(
             timestamp) receives 100% of the cluster's Shapley value; every
             later copy receives 0.0 and is excluded from the K-neighborhood.
             Ignored in the additive (``N < K``) branch.
+        score_clamp: If set, reject the result when any single row's Shapley
+            value exceeds ``score_clamp * median(phi)``. A single row
+            contributing >3x the median is almost always poisoned data or
+            label leakage, not genuine utility — reject early rather than
+            publishing a fake LARP result. Set to ``None`` to disable.
 
     Returns:
         The averaged Shapley value per training row, plus run diagnostics.
 
     Raises:
-        KNNShapleyError: On shape mismatches, mismatched counts, or ``k < 1``.
+        KNNShapleyError: On shape mismatches, mismatched counts, ``k < 1``,
+            or when ``score_clamp`` is exceeded.
     """
     features = _as_2d(train, "train")
     query_features = _as_2d(queries, "queries")
@@ -381,6 +427,7 @@ def knn_shapley(
             phi = np.zeros(n, dtype=np.float64)
             for qi in range(m):
                 phi += _utility_vector(utility, y, float(y_query[qi])) / (m * k)
+        phi = _apply_score_clamp(phi, score_clamp)
         return KNNShapleyResult(
             phi=phi,
             n=n,
@@ -471,8 +518,9 @@ def knn_shapley(
                 minlength=n,
             )
 
+    phi = _apply_score_clamp(phi_sum / m, score_clamp)
     return KNNShapleyResult(
-        phi=phi_sum / m,
+        phi=phi,
         n=n,
         n_queries=m,
         k=k,

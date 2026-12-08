@@ -12,6 +12,41 @@ use crate::error::{DshapCoreError, Result};
 use matrixmultiply::dgemm;
 use rayon::prelude::*;
 
+/// Score Clamp Guardrail: reject results where any single row's Shapley value
+/// exceeds ``score_clamp * median(phi)``.
+///
+/// A row contributing more than ``score_clamp`` times the median Shapley value
+/// is almost always poisoned data or label leakage, not genuine utility.
+/// Rejecting early prevents publishing a fake LARP result.
+fn apply_score_clamp(
+    phi: &mut Vec<f64>,
+    score_clamp: Option<f64>,
+) -> Result<()> {
+    let Some(clamp) = score_clamp else {
+        return Ok(());
+    };
+    if !clamp.is_finite() || clamp <= 0.0 {
+        return Err(DshapCoreError::Knn(format!(
+            "score_clamp must be finite and > 0, got {clamp}"
+        )));
+    }
+    if phi.is_empty() {
+        return Ok(());
+    }
+    let mut sorted = phi.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median_phi = sorted[sorted.len() / 2];
+    let max_phi = sorted[sorted.len() - 1];
+    if median_phi > 0.0 && max_phi > clamp * median_phi {
+        return Err(DshapCoreError::Knn(format!(
+            "score_clamp violated: max(phi)={max_phi:.6} exceeds {clamp}x median(phi)={median_phi:.6}. \
+             Single-row dominance indicates poisoned data or label leakage; \
+             rejecting rather than publishing a fake result."
+        )));
+    }
+    Ok(())
+}
+
 /// Utility kernel used to score how useful a training row is to a validation
 /// point. The KNN-Shapley recurrence is linear in the per-neighbour utility,
 /// so any bounded utility `u(z_train, z_val)` works — not only the 0/1 label
@@ -425,6 +460,7 @@ pub fn knn_shapley(
     query_batch_size: Option<usize>,
     max_queries: Option<usize>,
     seed: u64,
+    score_clamp: Option<f64>,
 ) -> Result<KNNShapleyResult> {
     let train_f: Vec<f64> = train_labels.iter().map(|&v| v as f64).collect();
     let query_f: Vec<f64> = query_labels.iter().map(|&v| v as f64).collect();
@@ -444,6 +480,7 @@ pub fn knn_shapley(
         UtilityKernel::DiscreteMatch,
         None,
         None,
+        score_clamp,
     )
 }
 
@@ -481,12 +518,20 @@ pub fn knn_shapley_with_utility(
     kernel: UtilityKernel,
     sybil_epsilon: Option<f64>,
     frontier_l: Option<usize>,
+    score_clamp: Option<f64>,
 ) -> Result<KNNShapleyResult> {
     if let Some(eps) = sybil_epsilon
         && (!eps.is_finite() || eps < 0.0)
     {
         return Err(DshapCoreError::Knn(format!(
             "sybil_epsilon must be finite and >= 0, got {eps}"
+        )));
+    }
+    if let Some(clamp) = score_clamp
+        && (!clamp.is_finite() || clamp <= 0.0)
+    {
+        return Err(DshapCoreError::Knn(format!(
+            "score_clamp must be finite and > 0, got {clamp}"
         )));
     }
     if dim != query_dim {
@@ -547,7 +592,8 @@ pub fn knn_shapley_with_utility(
 
     if n < k {
         // Additive branch.
-        let phi = additive_shapley(train_targets, &q_targets, k, kernel);
+        let mut phi = additive_shapley(train_targets, &q_targets, k, kernel);
+        apply_score_clamp(&mut phi, score_clamp)?;
         let nu_full: f64 = phi.iter().sum();
         return Ok(KNNShapleyResult {
             phi,
@@ -912,7 +958,8 @@ pub fn knn_shapley_with_utility(
         }
     }
 
-    let phi: Vec<f64> = phi_sum.iter().map(|v| v / m as f64).collect();
+    let mut phi: Vec<f64> = phi_sum.iter().map(|v| v / m as f64).collect();
+    apply_score_clamp(&mut phi, score_clamp)?;
     let nu_full = full_total / m as f64;
 
     Ok(KNNShapleyResult {
@@ -1003,7 +1050,7 @@ mod tests {
         let queries = vec![0.05f64];
         let query_f = vec![1.0f64];
         knn_shapley_with_utility(
-            &train, &train_f, 6, 1, &queries, &query_f, 1, 1, 3, None, None, 0, kernel, None, None,
+            &train, &train_f, 6, 1, &queries, &query_f, 1, 1, 3, None, None, 0, kernel, None, None, None,
         )
         .unwrap()
     }
@@ -1028,6 +1075,7 @@ mod tests {
                 None,
                 None,
                 0,
+                None,
             )
             .unwrap()
         };
@@ -1079,6 +1127,7 @@ mod tests {
             None,
             0,
             UtilityKernel::DirectScore,
+            None,
             None,
             None,
         )
@@ -1138,6 +1187,7 @@ mod tests {
                     UtilityKernel::DiscreteMatch,
                     None,
                     None,
+                    None,
                 )
                 .unwrap()
             })
@@ -1180,7 +1230,7 @@ mod tests {
         let query_l = vec![1i64];
 
         let base = knn_shapley(
-            &train, &train_l, 4, 1, &queries, &query_l, 1, 1, 3, None, None, 0,
+            &train, &train_l, 4, 1, &queries, &query_l, 1, 1, 3, None, None, 0, None,
         )
         .unwrap();
         let discounted = knn_shapley_with_utility(
@@ -1199,6 +1249,7 @@ mod tests {
             UtilityKernel::DiscreteMatch,
             Some(1e-6),
             None, // frontier_l
+            None, // score_clamp
         )
         .unwrap();
 
@@ -1270,6 +1321,7 @@ mod tests {
             UtilityKernel::ContinuousL1 { scale: 1.0 },
             None,
             None,
+            None,
         )
         .unwrap();
         assert_eq!(result.branch, "additive");
@@ -1298,6 +1350,7 @@ mod tests {
             None,
             None,
             0,
+            None,
         )
         .unwrap();
         assert_eq!(result.branch, "additive");

@@ -158,7 +158,16 @@ contract VerifiableDataEscrow is ReentrancyGuard {
      * @param bps     Basis points committed inside the leaf.
      * @param proof   Sibling hashes from leaf to `payoutRoot`.
      *
-     * @dev CEI: the claimed bit and both counters are written before the token
+     * @dev Proof Verification Guardrail (anti-LARP): no valid Merkle proof,
+     *      no payout. `MerkleProof.verify(proof, payoutRoot, leaf)` must return
+     *      true before any state changes or token transfers occur. An empty
+     *      proof array only verifies for a single-leaf tree where the leaf
+     *      equals the root — every other case reverts with `InvalidProof()`.
+     *      This is the ultimate guardrail: fake leaves, fabricated bps, or
+     *      replayed proofs cannot extract funds because they cannot produce a
+     *      valid inclusion proof against the committed `payoutRoot`.
+     *
+     *      CEI: the claimed bit and both counters are written before the token
      *      transfer, and `nonReentrant` covers the transfer for tokens with
      *      hooks (ERC-777 and friends).
      *

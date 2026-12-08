@@ -342,7 +342,7 @@ fn build_py_result(result: knn::KNNShapleyResult) -> PyKNNShapleyResult {
 /// per-element Python objects) and releases the GIL for the heavy Rust phase.
 /// Both 1-D flat and 2-D `(N, D)` inputs are accepted; C-contiguity is required.
 #[pyfunction]
-#[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, sybil_epsilon=None, frontier_l=None))]
+#[pyo3(signature = (train, train_labels, n, dim, queries, query_labels, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, sybil_epsilon=None, frontier_l=None, score_clamp=None))]
 fn knn_shapley_py<'py>(
     py: Python<'py>,
     train: &Bound<'py, PyAny>,
@@ -359,6 +359,7 @@ fn knn_shapley_py<'py>(
     seed: u64,
     sybil_epsilon: Option<f64>,
     frontier_l: Option<usize>,
+    score_clamp: Option<f64>,
 ) -> PyResult<PyKNNShapleyResult> {
     // Zero-copy: borrow &[f64] straight out of the NumPy buffers. These slices
     // are Send + Sync, so they can safely cross `allow_threads`.
@@ -430,6 +431,7 @@ fn knn_shapley_py<'py>(
             UtilityKernel::DiscreteMatch,
             sybil_epsilon,
             frontier_l,
+            score_clamp,
         )
     })
     .map_err(core_err_to_py)?;
@@ -449,12 +451,15 @@ fn knn_shapley_py<'py>(
 ///
 /// `sybil_epsilon` (optional) discounts near-duplicate neighbours within
 /// euclidean distance `eps`.
+/// `score_clamp` (optional) rejects results where any single row's Shapley
+/// value exceeds ``score_clamp * median(phi)`` — a row contributing more than
+/// 3x the median is almost always poisoned data or label leakage.
 ///
 /// Uses zero-copy PEP 3118 buffer protocol when NumPy arrays are passed
 /// (zero bytes copied, zero PyFloat objects boxed), and releases the GIL
 /// during the heavy Rust computation.
 #[pyfunction]
-#[pyo3(signature = (train, train_targets, n, dim, queries, query_targets, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, kernel=None, sybil_epsilon=None, frontier_l=None))]
+#[pyo3(signature = (train, train_targets, n, dim, queries, query_targets, m, query_dim, k, query_batch_size=None, max_queries=None, seed=0, kernel=None, sybil_epsilon=None, frontier_l=None, score_clamp=None))]
 #[allow(clippy::too_many_arguments)]
 fn knn_shapley_utility_py<'py>(
     py: Python<'py>,
@@ -473,6 +478,7 @@ fn knn_shapley_utility_py<'py>(
     kernel: Option<String>,
     sybil_epsilon: Option<f64>,
     frontier_l: Option<usize>,
+    score_clamp: Option<f64>,
 ) -> PyResult<PyKNNShapleyResult> {
     let kernel = match kernel.as_deref() {
         None => UtilityKernel::DiscreteMatch,
@@ -531,6 +537,7 @@ fn knn_shapley_utility_py<'py>(
             kernel,
             sybil_epsilon,
             frontier_l,
+            score_clamp,
         )
     })
     .map_err(core_err_to_py)?;

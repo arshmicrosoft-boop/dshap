@@ -420,6 +420,79 @@ def export_embeddings(
     }
 
 
+def validate_dataset_schema(
+    records: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Validate a dataset before Merkle-root creation.
+
+    Rejects datasets that would produce fake LARP valuation results:
+
+    * **NaNs**: any row with missing text or label.
+    * **Duplicate rows**: identical (text, label) pairs appearing more than once.
+    * **Label flips**: identical text mapped to two different labels (the same
+      row cannot be both positive and negative).
+
+    Returns a metadata dict with ``schema_valid``, ``n_rows``, ``n_duplicates``,
+    ``n_label_flips``, and ``rejection_reason`` (empty if valid).
+
+    Raises:
+        ValueError: If the dataset fails schema validation — the Merkle root
+            is never created.
+    """
+    n_rows = len(records)
+    seen_texts: dict[str, list[Any]] = {}  # text -> list of labels seen
+    duplicates = 0
+    label_flips = 0
+    nan_rows = 0
+
+    for idx, record in enumerate(records):
+        text = record.get("text")
+        label = record.get("label")
+
+        # NaN check: missing text or label
+        if text is None or label is None:
+            nan_rows += 1
+            continue
+        text_str = str(text).strip()
+        if text_str == "":
+            nan_rows += 1
+            continue
+
+        # Duplicate / label-flip detection
+        if text_str in seen_texts:
+            duplicates += 1
+            existing_labels = seen_texts[text_str]
+            if label not in existing_labels:
+                label_flips += 1
+                existing_labels.append(label)
+        else:
+            seen_texts[text_str] = [label]
+
+    rejection_reason = ""
+    if nan_rows > 0:
+        rejection_reason = f"{nan_rows} row(s) with missing text or label (NaN)"
+    elif label_flips > 0:
+        rejection_reason = f"{label_flips} row(s) with label flips (same text, different label)"
+    elif duplicates > 0:
+        rejection_reason = f"{duplicates} duplicate row(s) (identical text + label)"
+
+    schema_valid = len(rejection_reason) == 0
+
+    if not schema_valid:
+        raise ValueError(
+            f"Dataset schema validation failed — Merkle root not created: {rejection_reason}"
+        )
+
+    return {
+        "schema_valid": schema_valid,
+        "n_rows": n_rows,
+        "n_duplicates": duplicates,
+        "n_label_flips": label_flips,
+        "n_nan_rows": nan_rows,
+        "rejection_reason": rejection_reason,
+    }
+
+
 def export(
     spec: HfDatasetSpec,
     output_dir: str | Path,
@@ -432,15 +505,24 @@ def export(
 
     The dataset is loaded once and reused for both JSONL and embedding export,
     avoiding a second full read for non-streaming splits.
+
+    Before computing the Merkle root, runs :func:`validate_dataset_schema` to
+    reject datasets with NaNs, duplicates, or label flips — preventing fake
+    LARP valuation results.
     """
     destination = Path(output_dir)
     destination.mkdir(parents=True, exist_ok=True)
 
     dataset = load_split(spec)
 
+    # Collect records once so we can validate schema before writing.
+    records = list(iter_records(dataset, spec))
+
+    # Schema guardrail: reject bad datasets before any Merkle root is created.
+    schema_info = validate_dataset_schema(records)
+
     jsonl_path = destination / "data.jsonl"
-    records = iter_records(dataset, spec)
-    n = write_jsonl(records, jsonl_path)
+    n = write_jsonl(iter(records), jsonl_path)
 
     info: dict[str, Any] = {
         "dataset": spec.dataset,
@@ -451,6 +533,7 @@ def export(
         "jsonl_bytes": jsonl_path.stat().st_size,
         "seed": spec.seed,
     }
+    info.update(schema_info)
 
     if spec.embed_model is not None:
         # Re-use the same loaded dataset object for embeddings (single pass).
