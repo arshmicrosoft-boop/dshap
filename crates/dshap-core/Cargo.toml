@@ -8,6 +8,7 @@ license = "Apache-2.0"
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
 sha3 = "0.10"
+tiny-keccak = { version = "2.0", features = ["keccak"] }
 blake3 = "1.6"
 hex = "0.4"
 rayon = "1.10"

@@ -17,6 +17,7 @@ pub mod knn;
 pub mod merkle;
 pub mod provenance;
 pub mod types;
+pub mod zk;
 
 pub use error::{DshapCoreError, Result};
 pub use ingest::{DatasetChunk, stream_lines};
