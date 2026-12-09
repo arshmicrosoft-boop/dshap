@@ -1,0 +1,10 @@
+[package]
+name = "shapley_derivation"
+version = "0.1.0"
+
+[dependencies]
+
+[dependencies.nargo_std]
+git = "https://github.com/noir-lang/noir"
+tag = "nargo-v0.33.0"
+directory = "stdlib"
