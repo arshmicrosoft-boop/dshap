@@ -269,15 +269,21 @@ pinned byte-for-byte to Solidity-computed constants in
 `registerDataset(root, challengeDuration)` is `payable`: it enforces
 `minChallengeDuration` and `minChallengeBond`, computes
 `datasetId = keccak256(root, sender, timestamp)`, and returns it to the escrow.
-The bond is refunded on `finalizeDataset` (after the challenge window) and
-forfeited on `invalidateDataset` (owner-only). Roots are immutable per
-registration — a corrected dataset must be registered as a new record.
+The bond is refunded on `finalizeDataset` (after the challenge window elapses
+without a challenge). A challenge can be opened during the window by anyone
+posting a matching `minChallengeBond` counter-bond via `challengeDataset`;
+adjudication is then performed by the configurable `disputeResolver`
+(defaulting to the owner) via `resolveChallenge(datasetId, upheld)`. If upheld,
+the submitter's bond is forfeited to the challenger and the dataset is
+invalidated; if rejected, the challenger's bond is forfeited to the submitter
+and the dataset is finalized. Roots are immutable per registration — a
+corrected dataset must be registered as a new record.
 
 `isValidDataset(datasetId, expectedRoot)` returns `true` **only** when
-`finalized && !invalidated && root == expectedRoot`. Claims against a root still
-inside its challenge window revert with `InvalidDataset` — this prevents a
-malicious submitter from registering a fake root and draining an escrow before
-the dispute period expires.
+`finalized && !invalidated && !challenged && root == expectedRoot`. Claims
+against a root still inside its challenge window revert with
+`ChallengeWindowClosed` — this prevents a malicious submitter from registering
+a fake root and draining an escrow before the dispute period expires.
 
 #### `ZkVerifiableDataEscrow` — Proof-Gated Subclass
 
@@ -291,6 +297,12 @@ constructed with the same `(datasetRoot, payoutRoot)` pair — that is harmless
 for the payout tree itself but means the proof does not bind the funding.
 Adding `address(this)`/`totalBudget` to the public inputs is the fix, and it
 requires a circuit change.
+
+The Noir circuit is implemented at `zk/shapley_derivation/src/main.nr` with a
+Rust witness generator in `crates/dshap-core/src/zk.rs` (BN254 Poseidon hash,
+OpenZeppelin sorted-pair Merkle verification, integer backward recurrence). It
+proves that `payoutRoot` was correctly derived from `datasetRoot` via the
+double-hashed leaf tree, without revealing individual contributor entries.
 
 The original Poseidon-nullifier anonymous-claim path is preserved as a separate
 contract, `AnonymousClaimEscrow` (with `SafeERC20`, `ReentrancyGuard`, and an
@@ -323,9 +335,9 @@ is planned for a future release.
 
 | Layer | Tests | Coverage |
 | :--- | :--- | :--- |
-| **Layer 1: Rust Core** | 57 / 57 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity |
+| **Layer 1: Rust Core** | 60 / 60 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
 | **Layer 2: Python & PyO3** | 210 / 210 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, BFT $\alpha$-trimmed mean, Sybil dedup |
-| **Layer 3: Solidity & Fuzz** | 67 / 67 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, bond slashing, cross-language Merkle vectors |
+| **Layer 3: Solidity & Fuzz** | 70 / 70 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, bonded two-step challenge, cross-language Merkle vectors |
 
 ```bash
 cargo test --all --release

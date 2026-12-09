@@ -10,9 +10,9 @@ Solidity escrow contracts (`contracts/`).
 
 | Layer | Tests | Coverage |
 | :--- | :--- | :--- |
-| **Layer 1: Rust Core** | 57 / 57 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity |
+| **Layer 1: Rust Core** | 60 / 60 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
 | **Layer 2: Python & PyO3** | 210 / 210 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, BFT $\alpha$-trimmed mean, Sybil dedup |
-| **Layer 3: Solidity & Fuzz** | 67 / 67 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, bond slashing, cross-language Merkle vectors |
+| **Layer 3: Solidity & Fuzz** | 70 / 70 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, bonded two-step challenge, cross-language Merkle vectors |
 
 ## Key Implementation Findings
 
@@ -88,19 +88,20 @@ Layer 3: Smart Contracts (contracts/src)
 ├── DatasetRegistry.sol: bonded challenge window, two-step dispute resolution
 ├── VerifiableDataEscrow.sol: SafeERC20, ReentrancyGuard, BitMaps, OZ Merkle
 ├── ZkVerifiableDataEscrow.sol: IUltraVerifier gate over [datasetRoot, payoutRoot]
-└── AnonymousClaimEscrow.sol: Poseidon nullifier anonymous claim escrow
+├── AnonymousClaimEscrow.sol: Poseidon nullifier anonymous claim escrow
+└── crates/dshap-stylus: Rust WASM crate — verify_rfc6962_proof, apportion_hamilton_bps
 ```
 
 ## Verification
 
 ```bash
-# 1. Rust core (57 tests)
+# 1. Rust core (60 tests)
 cargo test --all --release
 
 # 2. Python engine & PyO3 bindings (210 tests)
 pytest
 
-# 3. Solidity contracts + 10,000-run stateful fuzzing (67 tests)
+# 3. Solidity contracts + 10,000-run stateful fuzzing (70 tests)
 cd contracts && forge test -vvv --fuzz-runs 10000
 
 # 4. Head-to-head Rust vs. NumPy benchmark
@@ -122,7 +123,9 @@ python scripts/bench_vs_python.py
   with `verifyShapleyProof` over `[datasetRoot, payoutRoot]` via `IUltraVerifier`.
   The verifier is trusted; a malicious verifier that always returns `true`
   reduces the contract to the parent escrow. A Noir circuit for the derivation
-  proof is under development (`zk/shapley_derivation/`).
+  proof is implemented at `zk/shapley_derivation/src/main.nr` with a Rust
+  witness generator in `crates/dshap-core/src/zk.rs` (BN254 Poseidon hash,
+  OpenZeppelin sorted-pair Merkle verification, integer backward recurrence).
 * **Embedding assumption**: Exact KNN-Shapley operates in representation space.
   If two contributors submit semantically identical data paraphrased differently,
   or embeddings are computed by an untrusted client rather than a deterministic
