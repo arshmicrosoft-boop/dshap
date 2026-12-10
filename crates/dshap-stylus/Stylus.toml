@@ -1,0 +1,4 @@
+[workspace]
+
+[workspace.networks]
+arbitrum-sepolia = { url = "https://sepolia-rollup.arbitrum.io/rpc", chain_id = 421614 }
