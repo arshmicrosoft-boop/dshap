@@ -177,29 +177,27 @@ pub fn knn_ratio_vector(n: usize, k: usize) -> Result<Vec<f64>> {
 }
 
 // ============================================================================
-// BREAKTHROUGH 3: Exact First-Seen Deduplication via Reverse Triangle Inequality
+// Norm-Window Deduplication via Reverse Triangle Inequality
 // ============================================================================
 //
-// BREAKTHROUGH 3 (Norm-Window Deduplication):
-//   By the reverse triangle inequality in R^D:
+// By the reverse triangle inequality in R^D:
 //
 //       | ||x_i||_2 - ||x_j||_2 | <= ||x_i - x_j||_2
 //
 //   Two rows can satisfy ||x_i - x_j||_2 <= eps ONLY IF their scalar Euclidean
 //   norms lie within [norm_j - eps, norm_j + eps]. We therefore maintain
 //   accepted unique points sorted by norm and use binary search to inspect only
-//   the narrow norm window. This is 100% mathematically identical to brute-force
+//   the narrow norm window. This is mathematically identical to brute-force
 //   O(N^2 * D) checking (zero false positives, zero false negatives) but drops
-//   complexity from O(N^2 * D) to O(N log N + N * w_eps * D), a >200x speedup
-//   at N = 50,000.
+//   complexity from O(N^2 * D) to O(N log N + N * w_eps * D).
 //
-// BREAKTHROUGH 2 (IEEE-754 Bit-Packed Register Sort):
+// Bit-Packed Register Sort:
 //   For any non-negative IEEE-754 float d >= 0.0, the raw 32-bit integer
 //   representation d.to_bits() is strictly order-isomorphic to d itself. By
 //   packing (f32_bits << 32) | index into a single u64, sorting becomes a
 //   branchless u64 comparison with zero indirect q_dists[a] lookups.
 //
-// BREAKTHROUGH 3 (Abel Tail Factorization) — MEASURED AND REJECTED:
+// Abel Tail Factorization — MEASURED AND REJECTED:
 //   Idea: Abel summation-by-parts collapses Jia et al.'s O(N log N) sequential
 //   recurrence into a closed form over the sorted head [1..L] plus an analytic
 //   tail closure over the unsorted tail [L+1..N], reusing a precomputed global
