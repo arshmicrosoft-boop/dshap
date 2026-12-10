@@ -27,6 +27,27 @@ jobs:
       - name: Cross-Language Merkle Leaf/Root Parity
         run: cargo test -p dshap-core test_oz_merkle_leaf_encoding test_oz_merkle_root_encoding
 
+  stylus-wasm:
+    name: Stylus Native Tests & WASM Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      # The verification logic is platform-independent and runs natively.
+      - name: Native tests
+        run: cargo test -p dshap-stylus
+      - name: Clippy (deny warnings)
+        run: cargo clippy -p dshap-stylus --all-targets -- -D warnings
+      # The `#[external]` block is gated on `target_arch = "wasm32"`, so this is
+      # the only step that compiles it. It cannot run on a Windows/MSVC host
+      # (see crates/dshap-stylus/Cargo.toml), which is why it lives here.
+      - name: Type-check the Stylus entrypoints (wasm32)
+        run: cargo check -p dshap-stylus --target wasm32-unknown-unknown --features stylus-sdk
+
   python-engine:
     name: Python Engine (210 Tests)
     runs-on: ubuntu-latest

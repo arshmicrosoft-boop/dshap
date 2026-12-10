@@ -48,6 +48,8 @@ Environment variables (or .env file):
     TOTAL_POOL_WEI=1000000000000000000  # 1 test token = 1e18 wei
     CHALLENGE_BOND_WEI=10000000000000000  # 0.01 ETH
     GRACE_PERIOD_SECONDS=259200         # 3 days
+    STYLUS_VERIFIER_ADDRESS=0x...       # optional, deployed Stylus program;
+                                        #   unset => Solidity-only verification
     SKIP_WAIT=true                      # skip finalization wait on live net
 
 Usage:
@@ -76,6 +78,82 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+# Every receipt this script sees is recorded here and written to
+# `benchmarks/artifacts/` at the end. The point is that `BENCHMARKS.md` can quote
+# `gasUsed` figures that are traceable to a receipt file in the repo instead of
+# to a number someone typed. Keeping it module-level rather than threading a
+# collector through every call site is deliberate: a missed call site would
+# silently drop the measurement, and the empty-artifacts check at the end makes
+# that loud.
+_RECEIPTS: list[dict[str, Any]] = []
+
+
+def _jsonable(value: Any) -> Any:
+    """Convert a web3 receipt into plain JSON types.
+
+    HexBytes is a `bytes` subclass, so the bytes branch catches hashes before the
+    generic sequence branch. AttributeDict is a Mapping.
+    """
+    from collections.abc import Mapping
+
+    if isinstance(value, (bytes, bytearray)):
+        return "0x" + bytes(value).hex()
+    if isinstance(value, Mapping):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    return str(value)
+
+
+def _record_receipt(label: str, receipt: Any) -> None:
+    _RECEIPTS.append(
+        {
+            "label": label,
+            "txHash": _jsonable(receipt.transactionHash),
+            "blockNumber": int(receipt.blockNumber),
+            "gasUsed": int(receipt.gasUsed),
+            "status": int(receipt.status),
+            "contractAddress": _jsonable(receipt.get("contractAddress")),
+            "receipt": _jsonable(receipt),
+        }
+    )
+
+
+def write_benchmark_artifacts(w3: Web3, addresses: dict[str, str]) -> Path:
+    """Write one file per receipt plus a summary index.
+
+    Committed to the repo so that every published gas number has a receipt beside
+    it. If this produces nothing, the script did not actually touch a chain and
+    `BENCHMARKS.md` must not claim otherwise.
+    """
+    out_dir = ROOT / "benchmarks" / "artifacts"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    chain_id = w3.eth.chain_id
+    block_number = int(w3.eth.block_number)
+
+    for entry in _RECEIPTS:
+        slug = entry["label"].lower().replace(" ", "-").replace("/", "-")
+        path = out_dir / f"receipt-{slug}-{entry['txHash']}.json"
+        path.write_text(
+            json.dumps(entry["receipt"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+
+    summary = {
+        "chainId": chain_id,
+        "blockNumber": block_number,
+        "rpc": os.getenv("ARBITRUM_SEPOLIA_RPC_URL", ""),
+        "addresses": addresses,
+        "receipts": [
+            {k: v for k, v in entry.items() if k != "receipt"} for entry in _RECEIPTS
+        ],
+    }
+    summary_path = out_dir / f"gas-summary-chain{chain_id}-block{block_number}.json"
+    summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return summary_path
 
 
 def load_env() -> dict[str, str]:
@@ -138,7 +216,8 @@ def wait_for_receipt(w3: Web3, tx_hash: str, label: str, timeout: int = 120) -> 
     print(f"  Waiting for {label} ({tx_hash[:10]}...) ...", end=" ", flush=True)
     receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=timeout)
     if receipt.status == 1:
-        print("confirmed ✓")
+        print(f"confirmed ✓  gasUsed={receipt.gasUsed:,}")
+        _record_receipt(label, receipt)
     else:
         print(f"REVERTED ✗ (status={receipt.status})")
         raise RuntimeError(f"{label} transaction reverted: {tx_hash.hex()}")
@@ -183,6 +262,26 @@ def main() -> int:
     print(f"Deployer balance: {w3.eth.get_balance(deployer.address) / 1e18:.4f} ETH")
 
     artifacts_dir = Path("contracts/out")
+
+    # Optional: address of the deployed Stylus verifier program. Checked for code
+    # rather than trusted, because a typo'd address is accepted by the escrow
+    # constructor (it is just an address) and then reverts on every claim, which
+    # the fallback turns into "claims work but are slower than expected" — a
+    # silent performance regression with no error to grep for.
+    stylus_verifier = os.getenv("STYLUS_VERIFIER_ADDRESS", "").strip()
+    if stylus_verifier:
+        stylus_verifier = Web3.to_checksum_address(stylus_verifier)
+        code = w3.eth.get_code(stylus_verifier)
+        if len(code) == 0:
+            print(
+                f"ERROR: STYLUS_VERIFIER_ADDRESS={stylus_verifier} has no code on chain "
+                f"{chain_id}. Deploy the Stylus program first, or unset the variable to "
+                "run Solidity-only."
+            )
+            sys.exit(1)
+        print(f"Stylus verifier: {stylus_verifier} ({len(code)} bytes of code)")
+    else:
+        print("Stylus verifier: not configured (Solidity MerkleProof.verify path)")
 
     # ------------------------------------------------------------------
     # Step 1: Dataset Ingestion & Valuation (Rust bridge)
@@ -370,6 +469,9 @@ def main() -> int:
             expiry_timestamp,
             env["grace_period_seconds"],
             deployer.address,
+            # address(0) => Solidity `MerkleProof.verify` only. The Stylus path is
+            # purely an optimisation when set; see `_verifyPayoutProof`.
+            stylus_verifier or "0x0000000000000000000000000000000000000000",
         ),
         "VerifiableDataEscrow",
     )
@@ -383,6 +485,19 @@ def main() -> int:
         address=Web3.to_checksum_address(escrow_address),
         abi=escrow_artifact["abi"],
     )
+
+    # Verify the constructor argument actually landed. `useStylus()` is derived
+    # from the immutable address, so this is a direct read of the wiring rather
+    # than a re-derivation that could agree with a bug in the constructor.
+    on_chain_stylus = escrow.functions.stylusVerifier().call()
+    expected = stylus_verifier or "0x0000000000000000000000000000000000000000"
+    if Web3.to_checksum_address(on_chain_stylus) != Web3.to_checksum_address(expected):
+        print(
+            f"ERROR: escrow.stylusVerifier()={on_chain_stylus} but expected {expected}. "
+            "The ABI and the contract disagree; do not trust this deployment."
+        )
+        sys.exit(1)
+    print(f"  useStylus() = {escrow.functions.useStylus().call()}")
 
     approve_tx = token.functions.approve(escrow_address, env["total_pool_wei"]).build_transaction(
         {"from": deployer.address, "nonce": w3.eth.get_transaction_count(deployer.address), "gas": 200_000}
@@ -504,6 +619,28 @@ def main() -> int:
     print(f"  Dataset root: {dataset_root}")
     print(f"  Arbiscan:  https://sepolia.arbiscan.io/address/{escrow_address}")
     print("=" * 60)
+
+    # Persist the receipts so every gas number in `BENCHMARKS.md` has a file
+    # beside it. Written last, so a run that fails midway leaves no half-filled
+    # summary that looks like a complete measurement.
+    if _RECEIPTS:
+        summary_path = write_benchmark_artifacts(
+            w3,
+            {
+                "registry": registry_address,
+                "token": token_address,
+                "escrow": escrow_address,
+                "datasetId": dataset_id_hex,
+                "payoutRoot": payout_root,
+                "datasetRoot": dataset_root,
+                "stylusVerifier": stylus_verifier or "",
+            },
+        )
+        print(f"\n  Gas receipts: {len(_RECEIPTS)} written under benchmarks/artifacts/")
+        print(f"  Summary:      {summary_path.relative_to(ROOT)}")
+        print("  Quote these figures in BENCHMARKS.md, with the receipt files committed.")
+    else:
+        print("\n  WARNING: no receipts recorded, so nothing was measured.")
 
     return 0
 

@@ -125,7 +125,8 @@ contract EscrowInvariantTest is Test {
             BUDGET,
             block.timestamp + 30 days,
             3 days,
-            depositor
+            depositor,
+            address(0)
         );
 
         vm.startPrank(depositor);

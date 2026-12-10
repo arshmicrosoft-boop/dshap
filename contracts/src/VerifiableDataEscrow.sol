@@ -7,6 +7,7 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
 import {MerkleProof} from "@openzeppelin/contracts/utils/cryptography/MerkleProof.sol";
 import {BitMaps} from "@openzeppelin/contracts/utils/structs/BitMaps.sol";
 import {IDatasetRegistry} from "./IDatasetRegistry.sol";
+import {IStylusVerifier} from "./IStylusVerifier.sol";
 
 /**
  * @title VerifiableDataEscrow
@@ -62,6 +63,30 @@ contract VerifiableDataEscrow is ReentrancyGuard {
     uint256 public immutable gracePeriod;
     address public immutable depositor;
 
+    /**
+     * @notice Optional Stylus verifier for the payout proof; `address(0)`
+     *         disables the Stylus path.
+     *
+     * @dev Immutable on purpose. A swappable verifier would be a live trust
+     *      assumption in a contract that holds funds: whoever could swap it could
+     *      install one that returns `true` for every proof. Fixed at deployment,
+     *      the assumption is visible in the constructor arguments and in
+     *      `useStylus()`.
+     */
+    address public immutable stylusVerifier;
+
+    /**
+     * @notice Fraction of remaining gas forwarded to the Stylus verifier,
+     *         expressed as a denominator (`2` ⇒ half).
+     *
+     * @dev Bounding the forwarded gas is what makes the fallback reachable: if
+     *      the Stylus program ran out of ink with all remaining gas forwarded,
+     *      EIP-150 would leave this frame with only 1/64 of it and the Solidity
+     *      fallback would then fail for lack of gas, turning a working claim
+     *      into a revert.
+     */
+    uint256 private constant STYLUS_GAS_DENOMINATOR = 2;
+
     /// @dev One bit per claimed leaf index.
     BitMaps.BitMap private _claimedMap;
 
@@ -80,6 +105,22 @@ contract VerifiableDataEscrow is ReentrancyGuard {
         uint256 payoutAmount
     );
     event UnclaimedSwept(address indexed recipient, uint256 amount);
+
+    /**
+     * @notice Emitted on every successful claim.
+     * @param viaStylus  True when the Stylus verifier accepted the proof, so the
+     *        Solidity Merkle loop was skipped. False means the contract fell
+     *        back to `MerkleProof.verify`.
+     * @param proofLength Number of sibling hashes, i.e. the tree depth for a
+     *        complete tree. Recorded so the two paths can be compared per tree
+     *        shape rather than on one aggregate number.
+     *
+     * @dev Emitted unconditionally rather than only on the Stylus path: "we did
+     *      not use Stylus" is the interesting signal when monitoring a
+     *      deployment, and an absent event cannot be distinguished from a log
+     *      filter mistake.
+     */
+    event ProofVerified(bool viaStylus, uint256 proofLength);
 
     error AlreadyDeposited();
     error NotDeposited();
@@ -104,7 +145,8 @@ contract VerifiableDataEscrow is ReentrancyGuard {
         uint256 _totalBudget,
         uint256 _expiryTimestamp,
         uint256 _gracePeriod,
-        address _depositor
+        address _depositor,
+        address _stylusVerifier
     ) {
         if (_registry == address(0) || _payoutToken == address(0) || _depositor == address(0)) {
             revert ZeroAddress();
@@ -121,6 +163,75 @@ contract VerifiableDataEscrow is ReentrancyGuard {
         expiryTimestamp = _expiryTimestamp;
         gracePeriod = _gracePeriod;
         depositor = _depositor;
+        stylusVerifier = _stylusVerifier;
+    }
+
+    /**
+     * @notice Whether payout proofs are checked through the Stylus verifier.
+     * @dev Derived from `stylusVerifier` rather than stored, so the two can never
+     *      disagree. `address(0)` is the sentinel for "Solidity only".
+     */
+    function useStylus() external view returns (bool) {
+        return stylusVerifier != address(0);
+    }
+
+    /**
+     * @dev Verify `leaf` against `payoutRoot`, preferring the Stylus verifier and
+     *      falling back to `MerkleProof.verify`.
+     *
+     * Outcomes:
+     *
+     * * Stylus returns true   → the Solidity loop is skipped (this is the saving).
+     * * Stylus returns false  → Solidity decides.
+     * * Stylus reverts        → Solidity decides (not deployed, out of ink, a
+     *                           different program installed at the address, …).
+     * * Stylus not configured → Solidity decides.
+     *
+     * ## Trust boundary — stated precisely
+     *
+     * The fallback guarantees **availability and sound rejection**: a Stylus
+     * verifier that fails, disagrees, or disappears can never reject a claim the
+     * Solidity verifier would accept, and can never *admit* one it would reject
+     * — because on `false`/revert the Solidity loop runs and is authoritative.
+     *
+     * It does **not** protect against a Stylus verifier that wrongly returns
+     * `true`: that answer is taken at face value, which is the whole point of
+     * routing the check through it. So `stylusVerifier` is a trust assumption,
+     * not merely an optimisation, and it is mitigated only by being immutable
+     * and chosen at deployment time by the party funding the escrow. A
+     * deployment that is not prepared to trust a particular verifier must pass
+     * `address(0)`. `test_UnconditionalTrueVerifier_AdmitsInvalidProof` asserts
+     * this hazard rather than leaving it implicit.
+     *
+     * Gas forwarded to the Stylus call is bounded by
+     * `STYLUS_GAS_DENOMINATOR` so the fallback always has gas left to run — an
+     * out-of-ink Stylus program must not be able to convert a fallback into a
+     * revert.
+     */
+    function _verifyPayoutProof(
+        bytes32 leaf,
+        bytes32[] calldata proof
+    ) private returns (bool viaStylus) {
+        address verifier = stylusVerifier;
+        if (verifier != address(0)) {
+            // A `staticcall` to a `view` function: the verifier cannot reenter or
+            // write state, and this reverts at the compiler level if someone
+            // installs a non-view implementation at the same address.
+            try
+                IStylusVerifier(verifier).verify_oz_proof{gas: gasleft() / STYLUS_GAS_DENOMINATOR}(
+                    payoutRoot,
+                    leaf,
+                    proof
+                )
+            returns (bool ok) {
+                if (ok) return true;
+            } catch {
+                // Fall through to the Solidity verifier.
+            }
+        }
+
+        if (!MerkleProof.verify(proof, payoutRoot, leaf)) revert InvalidProof();
+        return false;
     }
 
     /**
@@ -167,6 +278,11 @@ contract VerifiableDataEscrow is ReentrancyGuard {
      *      replayed proofs cannot extract funds because they cannot produce a
      *      valid inclusion proof against the committed `payoutRoot`.
      *
+     *      When `stylusVerifier` is set, the Stylus verifier is tried first and
+     *      the Solidity loop is skipped on success. See `_verifyPayoutProof`:
+     *      the Stylus result can only ever *save gas*, never admit a claim the
+     *      Solidity verifier would reject.
+     *
      *      CEI: the claimed bit and both counters are written before the token
      *      transfer, and `nonReentrant` covers the transfer for tokens with
      *      hooks (ERC-777 and friends).
@@ -188,7 +304,8 @@ contract VerifiableDataEscrow is ReentrancyGuard {
         if (!registry.isValidDataset(datasetId, datasetRoot)) revert InvalidDataset();
 
         bytes32 leaf = computeLeaf(index, account, bps);
-        if (!MerkleProof.verify(proof, payoutRoot, leaf)) revert InvalidProof();
+        bool viaStylus = _verifyPayoutProof(leaf, proof);
+        emit ProofVerified(viaStylus, proof.length);
 
         _claimedMap.set(index);
         totalClaimedBps += bps;

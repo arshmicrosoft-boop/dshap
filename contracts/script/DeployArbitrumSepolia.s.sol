@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {Script} from "forge-std/Script.sol";
+import {console2} from "forge-std/console2.sol";
 import {DatasetRegistry} from "../src/DatasetRegistry.sol";
 import {VerifiableDataEscrow} from "../src/VerifiableDataEscrow.sol";
 import {AnonymousClaimEscrow} from "../src/AnonymousClaimEscrow.sol";
@@ -74,6 +75,17 @@ contract DeployArbitrumSepolia is Script {
         uint256 tokenSupply =
             vm.envOr("TOTAL_SUPPLY", DEFAULT_TOKEN_SUPPLY);
         address verifier = vm.envOr("VERIFIER_ADDRESS", address(0));
+        // Address of the deployed Stylus verifier program. Optional: leaving it
+        // unset keeps the escrow on the Solidity `MerkleProof.verify` path, which
+        // is the intended degradation mode (see `VerifiableDataEscrow`).
+        address stylusVerifier = vm.envOr("STYLUS_VERIFIER_ADDRESS", address(0));
+        // A verifier address with no code is accepted by the escrow constructor and
+        // then reverts on every claim, which the fallback converts into "claims
+        // work, but the Stylus path never engages" — a silent performance
+        // regression with nothing in the logs to grep for. Fail at deploy instead.
+        if (stylusVerifier != address(0) && stylusVerifier.code.length == 0) {
+            revert("STYLUS_VERIFIER_ADDRESS has no code");
+        }
         uint256 expiryOffset =
             vm.envOr("EXPIRY_OFFSET_SECONDS", DEFAULT_EXPIRY_OFFSET);
         uint256 gracePeriod =
@@ -100,16 +112,22 @@ contract DeployArbitrumSepolia is Script {
         // Constructor args are filled at settlement time by the Python orchestrator;
         // here we deploy a reference template. The orchestrator deploys the
         // per-dataset escrow with the committed payout root and budget.
+        //
+        // The template needs *valid* arguments or the constructor reverts: a zero
+        // budget trips `ZeroBudget()` and a zero expiry trips `InvalidExpiry()`.
+        // It is never deposited and its roots are zero, so it cannot pay anything
+        // out — it exists so the bytecode is on-chain and verifiable.
         VerifiableDataEscrow escrowTemplate = new VerifiableDataEscrow(
             address(registry),
             bytes32(0),   // datasetId — set per dataset by orchestrator
             bytes32(0),   // datasetRoot — set per dataset by orchestrator
             bytes32(0),   // payoutRoot — set per dataset by orchestrator
             address(token),
-            0,            // totalBudget — set per dataset by orchestrator
-            0,            // expiryTimestamp — set per dataset by orchestrator
-            0,            // gracePeriod — set per dataset by orchestrator
-            deployer      // depositor
+            1,            // totalBudget — placeholder, never deposited
+            block.timestamp + expiryOffset, // expiryTimestamp
+            gracePeriod,
+            deployer,     // depositor
+            stylusVerifier // address(0) => Solidity-only proof verification
         );
 
         // 4. AnonymousClaimEscrow — Poseidon-nullifier anonymous-claim escrow
@@ -122,5 +140,19 @@ contract DeployArbitrumSepolia is Script {
         );
 
         vm.stopBroadcast();
+
+        // --- Report ----------------------------------------------------------
+        // Printed rather than asserted: the gas figures for these deployments come
+        // from the broadcast artifacts and receipts, not from inside the script,
+        // so the most this can honestly do is say what exists and let the caller
+        // read `broadcast/DeployArbitrumSepolia.s.sol/<chainid>/run-latest.json`.
+        console2.log("DatasetRegistry        ", address(registry));
+        console2.log("MockERC20              ", address(token));
+        console2.log("VerifiableDataEscrow   ", address(escrowTemplate));
+        console2.log("AnonymousClaimEscrow   ", address(anonymousEscrow));
+        console2.log("stylusVerifier         ", stylusVerifier);
+        console2.log("useStylus              ", stylusVerifier != address(0));
+        console2.log("chainId                ", block.chainid);
+        console2.log("blockNumber            ", block.number);
     }
 }

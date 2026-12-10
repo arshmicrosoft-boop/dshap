@@ -69,7 +69,10 @@ contract ZkVerifiableDataEscrow is VerifiableDataEscrow {
             _totalBudget,
             _expiryTimestamp,
             _gracePeriod,
-            _depositor
+            _depositor,
+            // The ZK variant replaces the Merkle payout proof with a
+            // UltraVerifier proof, so the Stylus Merkle verifier is unused here.
+            address(0)
         )
     {
         if (_verifier == address(0)) revert ZeroAddress();

@@ -60,7 +60,8 @@ contract VerifiableDataEscrowTest is Test {
             BUDGET,
             expiry,
             GRACE,
-            depositor
+            depositor,
+            address(0)
         );
 
         vm.startPrank(depositor);
@@ -318,7 +319,8 @@ contract VerifiableDataEscrowTest is Test {
             BUDGET,
             expiry,
             GRACE,
-            depositor
+            depositor,
+            address(0)
         );
 
         vm.expectRevert(VerifiableDataEscrow.ZeroAddress.selector);
@@ -331,7 +333,8 @@ contract VerifiableDataEscrowTest is Test {
             BUDGET,
             expiry,
             GRACE,
-            depositor
+            depositor,
+            address(0)
         );
 
         vm.expectRevert(VerifiableDataEscrow.ZeroAddress.selector);
@@ -344,6 +347,7 @@ contract VerifiableDataEscrowTest is Test {
             BUDGET,
             expiry,
             GRACE,
+            address(0),
             address(0)
         );
     }
@@ -359,7 +363,8 @@ contract VerifiableDataEscrowTest is Test {
             0,
             expiry,
             GRACE,
-            depositor
+            depositor,
+            address(0)
         );
     }
 
@@ -374,7 +379,8 @@ contract VerifiableDataEscrowTest is Test {
             BUDGET,
             block.timestamp,
             GRACE,
-            depositor
+            depositor,
+            address(0)
         );
     }
 
@@ -397,7 +403,8 @@ contract VerifiableDataEscrowTest is Test {
             BUDGET,
             expiry,
             GRACE,
-            depositor
+            depositor,
+            address(0)
         );
         vm.startPrank(depositor);
         token.approve(address(e), BUDGET);
@@ -417,7 +424,8 @@ contract VerifiableDataEscrowTest is Test {
             BUDGET,
             expiry,
             GRACE,
-            depositor
+            depositor,
+            address(0)
         );
     }
 }
@@ -467,7 +475,8 @@ contract VerifiableDataEscrowReentrancyTest is Test {
             BUDGET,
             expiry,
             3 days,
-            depositor
+            depositor,
+            address(0)
         );
 
         vm.startPrank(depositor);

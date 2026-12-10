@@ -2,18 +2,43 @@
 name = "dshap-stylus"
 version = "0.1.0"
 edition = "2024"
-description = "Arbitrum Stylus WASM verification primitives for dshap: RFC 6962 Merkle proofs and Hamilton 10,000 bps apportionment"
+description = "Arbitrum Stylus WASM verification primitives for dshap: Merkle proofs, Poseidon over BN254, Hamilton apportionment and KNN-Shapley spot-checks"
 
 [dependencies]
 sha2 = { version = "0.10", default-features = false }
-alloy-primitives = { version = "0.4", default-features = false, features = ["std"] }
-# Enable with --features stylus-sdk to expose #[external] entrypoints
-# for Arbitrum Stylus. Pin to the stylus-sdk-rs release you target.
+sha3 = { version = "0.10", default-features = false }
+# Enable with `--features stylus-sdk` to expose #[external] entrypoints for
+# Arbitrum Stylus. This is the only dependency the deployed WASM needs beyond
+# `sha2`/`sha3`; all arithmetic (BN254 Fr, Poseidon) is hand-rolled in `src/`.
 stylus-sdk = { version = "0.4", optional = true }
+
+# Test-only reference implementations. These cross-check the hand-rolled BN254
+# arithmetic and the Poseidon permutation; they are NOT linked into the deployed
+# WASM (dev-dependencies never enter the artifact).
+[dev-dependencies]
+light-poseidon = "0.5"
+# Must match light-poseidon 0.5's ark version (0.6) so the `Fr` types unify.
+ark-bn254 = "0.6"
+ark-ff = "0.6"
+
+# `stylus-sdk` 0.4 hard-enables alloy-primitives' `native-keccak` feature, which
+# declares `extern "C" { fn native_keccak256(..) }` for the Stylus VM hook. That
+# symbol only exists when linking for the Stylus VM, so the SDK's proc-macro
+# crate cannot be linked on a Windows/MSVC host (LNK2019) and the wasm-gated
+# module below cannot be built there.
+#
+# The Stylus entrypoints are therefore compile-checked in CI on Linux
+# (`.github/workflows/ci.yml`, job `stylus-wasm`), which is also where
+# `cargo stylus build` runs. Everything the entrypoints actually compute lives
+# in host-tested modules outside that gate, so `cargo test -p dshap-stylus`
+# covers the logic on any platform.
 
 [features]
 default = []
 stylus-sdk = ["dep:stylus-sdk"]
+# Exposes the off-chain tree builders outside `cfg(test)`. Kept opt-in so the
+# deployed WASM artifact does not carry builder code it never calls.
+std-builders = []
 
 [lib]
 crate-type = ["cdylib", "rlib"]
