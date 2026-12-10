@@ -252,7 +252,24 @@ distinct leaves. The Rust bridge (`compute_oz_leaf_hash`, `oz_hash_pair`) is
 pinned byte-for-byte to Solidity-computed constants in
 `test_oz_merkle_leaf_encoding` / `test_oz_merkle_root_encoding`.
 
-#### Security Invariants in `VerifiableDataEscrow`
+#### `VerifiableDataEscrow` — Stylus Interop (`contracts/src/IStylusVerifier.sol`)
+
+The escrow constructor takes an optional immutable `stylusVerifier` address (10th
+argument). When non-zero, `_verifyPayoutProof` first issues a bounded
+`staticcall` (`STYLUS_GAS_DENOMINATOR = 2`, so half the remaining gas) to
+`IStylusVerifier.verify_oz_proof`. On `true` the Solidity `MerkleProof.verify`
+loop is skipped (gas saving); on `false` or `revert` the contract falls back to
+its own `MerkleProof.verify`, which is authoritative. `useStylus()` is derived
+(`stylusVerifier != address(0)`) so the two can never disagree.
+
+Trust boundary: the fallback guarantees availability and sound rejection — a
+broken or missing Stylus verifier can never change who gets paid, only cost gas.
+The Stylus result is accepted as authoritative on `true`, so `stylusVerifier` is
+a deployment-time trust assumption, mitigated by immutability and a pre-deploy
+code-length check (`stylusVerifier.code.length > 0`). `StylusInterop.t.sol`
+includes a 5,000-run differential fuzz proving the honest Stylus path agrees
+with `MerkleProof.verify`, plus a test pinning the documented hazard that an
+unconditional-`true` verifier admits invalid proofs.
 
 | Invariant | Mechanism |
 | :--- | :--- |
@@ -335,14 +352,16 @@ is planned for a future release.
 
 | Layer | Tests | Coverage |
 | :--- | :--- | :--- |
-| **Layer 1: Rust Core** | 60 / 60 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
+| **Layer 1: Rust Core** | 59 / 59 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
+| **Layer 1b: Rust Stylus WASM** | 45 / 45 | BN254 Fr Montgomery arithmetic, Poseidon t=3/RF=8/RP=57 parity vs `light-poseidon`, OZ/RFC6962 Merkle, spot-check error codes, ABI word narrowing |
 | **Layer 2: Python & PyO3** | 210 / 210 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, BFT $\alpha$-trimmed mean, Sybil dedup |
-| **Layer 3: Solidity & Fuzz** | 70 / 70 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, bonded two-step challenge, cross-language Merkle vectors |
+| **Layer 3: Solidity & Fuzz** | 86 / 86 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, Stylus interop fallback, Poseidon gas baseline |
 
 ```bash
-cargo test --all --release
-pytest
-cd contracts && forge test -vvv --fuzz-runs 10000
+cargo test --all --release          # Rust core: 59 tests
+cargo test -p dshap-stylus          # Rust Stylus WASM: 45 tests
+pytest                              # Python engine: 210 tests
+cd contracts && forge test -vvv --fuzz-runs 10000  # Solidity: 86 tests
 ```
 
 ## References

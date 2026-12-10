@@ -10,9 +10,14 @@ Solidity escrow contracts (`contracts/`).
 
 | Layer | Tests | Coverage |
 | :--- | :--- | :--- |
-| **Layer 1: Rust Core** | 60 / 60 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
+| **Layer 1a: Rust Core** | 59 / 59 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
+| **Layer 1b: Rust Stylus WASM** | 45 / 45 | BN254 Fr Montgomery arithmetic, Poseidon t=3/RF=8/RP=57 parity vs `light-poseidon`, OZ/RFC6962 Merkle, spot-check error codes, ABI word narrowing |
 | **Layer 2: Python & PyO3** | 210 / 210 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, BFT $\alpha$-trimmed mean, Sybil dedup |
-| **Layer 3: Solidity & Fuzz** | 70 / 70 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, bonded two-step challenge, cross-language Merkle vectors |
+| **Layer 3: Solidity & Fuzz** | 86 / 86 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, Stylus interop fallback, Poseidon gas baseline |
+
+**Total: 400 passing tests.** See [`BENCHMARKS.md`](BENCHMARKS.md) for measured
+Poseidon ($10^5$ gas on EVM) and `MerkleProof.verify` gas profiles, plus the
+pending Stylus live-deployment column.
 
 ## Key Implementation Findings
 
@@ -87,26 +92,44 @@ Layer 2: Python Engine (src/dshap + crates/dshap-python)
 Layer 3: Smart Contracts (contracts/src)
 ├── DatasetRegistry.sol: bonded challenge window, two-step dispute resolution
 ├── VerifiableDataEscrow.sol: SafeERC20, ReentrancyGuard, BitMaps, OZ Merkle
+│   └── 10-arg ctor: immutable `stylusVerifier` + `STYLUS_GAS_DENOMINATOR=2`
+│   bounded `try/catch` + `MerkleProof.verify` fallback (see `StylusInterop.t.sol`)
 ├── ZkVerifiableDataEscrow.sol: IUltraVerifier gate over [datasetRoot, payoutRoot]
 ├── AnonymousClaimEscrow.sol: Poseidon nullifier anonymous claim escrow
-└── crates/dshap-stylus: Rust WASM crate — verify_rfc6962_proof, apportion_hamilton_bps
+├── contracts/test/bench/PoseidonSolidity.sol: generated EVM baseline
+│   (122,684 gas hash2 / 118,121 core / 4,727 table fill)
+└── crates/dshap-stylus: Rust WASM crate — verify_rfc6962_proof,
+    apportion_hamilton_bps, poseidon2_hash, poseidon_merkle_verify,
+    verify_single_contribution (see `stylus-wasm` CI job)
 ```
 
 ## Verification
 
 ```bash
-# 1. Rust core (60 tests)
+# 1. Rust core (59 tests)
 cargo test --all --release
 
-# 2. Python engine & PyO3 bindings (210 tests)
+# 2. Rust Stylus WASM verification primitives (45 tests)
+cargo test -p dshap-stylus
+cargo clippy -p dshap-stylus --all-targets -- -D warnings
+# Stylus WASM gate compile-check (CI only; Windows/MSVC cannot link stylus-sdk):
+cargo check -p dshap-stylus --target wasm32-unknown-unknown --features stylus-sdk
+
+# 3. Python engine & PyO3 bindings (210 tests)
 pytest
 
-# 3. Solidity contracts + 10,000-run stateful fuzzing (70 tests)
+# 4. Solidity contracts + 10,000-run stateful fuzzing (86 tests)
 cd contracts && forge test -vvv --fuzz-runs 10000
 
-# 4. Head-to-head Rust vs. NumPy benchmark
-python scripts/bench_vs_python.py
+# 5. Measured gas baselines (regenerate, do not hand-edit)
+python scripts/gen_poseidon_solidity.py --check
+forge test --match-contract PoseidonSolidityTest -vv   # prints 122,684 / 118,121 / 4,727
+forge test --match-contract GasProfileTest -vv          # prints MerkleProof.verify per depth
 ```
+
+# 6. Live Arbitrum Sepolia (burner wallet only; keys never committed)
+`python scripts/orchestrate_arbitrum_sepolia.py` writes raw receipts to
+`benchmarks/artifacts/`; `BENCHMARKS.md` quotes `gasUsed` from those files.
 
 ## Scope & Limitations
 
