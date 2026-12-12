@@ -361,8 +361,8 @@ with `grep`. They are executed by the CI jobs named in the last column.
 | **Layer 3: Solidity & fuzz** | 97 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, fee-on-transfer deposits, bonded-challenge lifecycle, Stylus interop fallback, Poseidon gas baseline | `solidity-foundry-invariants` |
 
 ```bash
-cargo test --all --release          # Rust core + stylus, 116 test functions
-pytest                              # Python engine: 252 passed, 7 skipped without the extension
+cargo test --all --release          # Rust core + stylus, 117 test functions
+pytest                              # Python engine: 264 with the built extension (252 pass + 7 skip without it)
 cd contracts && forge soldeer install && forge test -vvv --fuzz-runs 10000
 ```
 

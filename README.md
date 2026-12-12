@@ -82,15 +82,16 @@ Run it yourself; these are the numbers from a clean checkout of this commit.
 
 | Suite | Command | Result |
 | :--- | :--- | :--- |
-| Python engine | `pytest` | **252 passed**, 7 skipped¹ — **78.7%** branch coverage |
+| Python engine | `pytest` | **264 passed** in CI¹, 0 skipped — **78.9%** branch coverage |
 | Lint | `ruff check .` | clean |
 | Types | `mypy` (strict) | clean, 28 modules |
-| Rust core | `cargo test --all --release` | 116 `#[test]` functions, efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
+| Rust core | `cargo test --all --release` | 117 `#[test]` functions, efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
 | Stylus WASM | `cargo test -p dshap-stylus` | 45 of those tests: BN254/Poseidon parity, Merkle verification, ABI narrowing |
 | Solidity | `forge test --fuzz-runs 10000` | 97 test functions: stateful invariants, reentrancy, double-claim, fee-on-transfer tokens, bonded-challenge lifecycle |
 
-¹ The 7 skipped tests exercise the compiled `dshap_python` extension and skip
-when it is absent. With `maturin develop` they run too.
+¹ In a source checkout without the compiled extension, `pytest` collects 264
+tests, of which 252 pass and 7 skip: those 7 are the cross-backend parity tests,
+which need `maturin develop` (CI builds the wheel first, so all 264 run there).
 
 The Rust and Solidity suites run in CI (`rust-core-and-invariants`,
 `stylus-wasm`, `solidity-foundry-invariants`) rather than here: counts are of
@@ -99,7 +100,7 @@ untested module cannot land silently.
 
 ## How the numbers hold up
 
-Three findings from building this, each with a regression test.
+Four findings from building this, each with a regression test.
 
 **1. Conserving the total does not mean distributing it correctly.** A
 Quickselect-Abel "tail factorization" sorted only the top *L* neighbours and
@@ -123,6 +124,18 @@ OpenZeppelin's double-hashed leaf
 sorted-pair hashing, pinned against Solidity-computed constants in
 `test_oz_merkle_leaf_encoding` / `test_oz_merkle_root_encoding`. A one-byte
 disagreement here is not a rounding error; it is a claim that reverts on-chain.
+
+**4. Clearing reused scratch space is only half the invariant.** `rayon`
+scratch buffers are sized for the full training set, but the Sybil path plays a
+smaller game over the deduplicated rows and reuses those buffers for every
+query. The keys were repacked for the smaller game and then the *whole* buffer
+was sorted, so leftover keys from the previous query were pulled into the current
+one: an index appeared twice, `sum(phi)` stayed plausible while every payout
+collapsed onto one row (`phi = [1.0, 0, 0, 0]` against `nu_full = 0.5`), and on
+the parity fixture correct values were scattered onto the wrong rows with the
+total intact. Every read and sort is now confined to `keys[..n_unique]`, pinned
+by `abel_kernel_ignores_reused_buffer_tail`, which drives the kernel through
+deliberately dirtied oversized buffers.
 
 ## Performance
 

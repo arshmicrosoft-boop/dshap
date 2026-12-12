@@ -246,9 +246,14 @@ one slice. `epsilon = 0` is a usable setting: it removes exact duplicates
 Both backends implement this identically (`_first_seen_unique_mask` in
 `src/dshap/knn/exact.py`, `filter_first_seen_unique_fast` in
 `crates/dshap-core/src/knn.rs`), and `tests/test_knn_backend.py` asserts row-for-
-row parity plus the efficiency identity. They did *not* match before 0.1: NumPy
-coalesced neighbours per query while Rust deduplicated rows, and an off-by-one in
-the Rust ratio index left ~11% of the value unallocated. See the CHANGELOG.
+row parity plus the efficiency identity. Parity is asserted at `rtol=1e-7`, the
+floor implied by the Rust kernel packing distances as `f32` into its sort key,
+while efficiency and the zero clone payout are asserted at `1e-12` on each
+backend independently. The two backends did *not* match before 0.1: NumPy
+coalesced neighbours per query while Rust deduplicated rows, an off-by-one in the
+Rust ratio index left ~11% of the value unallocated, and the kernel sorted scratch
+buffers sized for the full row count, dragging stale keys from the previous query
+into the deduplicated game. See the CHANGELOG.
 
 This is a heuristic, not a proof of identity. It defeats exact duplicates and
 near-duplicates (paraphrase with small edit distance in embedding space) up to

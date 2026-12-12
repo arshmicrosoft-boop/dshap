@@ -125,9 +125,9 @@ shipped under a tag yet.
   point — the wheel is built by hatchling — but its name made `pip install .`,
   `python -m build` and most editors assume a setuptools build that does not
   exist. `ROOT` now resolves one level up.
-- The README's test counts were stale (it claimed 210 Python tests; the runnable
-  suite collects 253, of which 248 pass and 5 skip without the compiled
-  extension) and it documented a module that does not exist (`src/dshap/consensus/bft.py`; validator aggregation lives in
+- The README's test counts were stale (it claimed 210 Python tests; the suite
+  collects 264 with the compiled extension, and 252 pass with 7 skipping in a
+  source checkout without it) and it documented a module that does not exist (`src/dshap/consensus/bft.py`; validator aggregation lives in
   `src/dshap/aggregate.py`). Counts are now per-suite and reproducible.
 - `LockUnavailable` renamed to `LockUnavailableError` for consistency with the
   rest of the error hierarchy.
