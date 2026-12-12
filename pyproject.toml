@@ -30,6 +30,14 @@ tables = ["pyarrow>=17.0"]
 [project.scripts]
 dshap = "dshap.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/soggybiscuits02/dshap"
+Documentation = "https://github.com/soggybiscuits02/dshap/blob/main/README.md"
+Repository = "https://github.com/soggybiscuits02/dshap"
+Changelog = "https://github.com/soggybiscuits02/dshap/blob/main/CHANGELOG.md"
+Issues = "https://github.com/soggybiscuits02/dshap/issues"
+Security = "https://github.com/soggybiscuits02/dshap/blob/main/SECURITY.md"
+
 [dependency-groups]
 dev = [
   "pytest>=8.3",
@@ -69,8 +77,34 @@ convention = "google"
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["ANN", "D101", "D102", "D103", "S101", "S104", "S105", "S311", "ARG001"]
-"benchmarks/**" = ["D103", "ANN", "S101"]
-"examples/**" = ["D103", "T201"]
+# The PyO3 binding suite lives next to the crate, not under tests/.
+"crates/dshap-python/tests/**" = [
+  "ANN", "D103", "S101", "B905",
+]
+# Demonstration and operator scripts. These are not imported by the package:
+# printed output is the deliverable, `assert`s are the didactic form, and the
+# Arbitrum scripts deliberately re-import after a sys.path insert. They stay in
+# scope for the defect-catching rules (F/E9), so a typo or bad name still fails.
+"benchmarks/**" = [
+  "D103", "ANN", "S101", "E501", "E741", "B905", "C420", "D205", "D212",
+]
+"tools/**" = [
+  "ANN001", "ARG001", "D101", "D102", "D103", "D205", "D212", "E501",
+  "RUF005", "S110", "S603",
+]
+"scripts/**" = [
+  "ANN001", "ANN401", "B905", "D103", "D205", "D212", "D415", "E402", "E501",
+  "E741", "PTH108", "PTH123", "S101", "S112", "S607", "SIM108", "UP031",
+]
+"examples/**" = [
+  "ANN201", "B905", "C420", "D103", "D205", "D212", "D415", "E501", "E741",
+  "PTH118", "PTH123", "S101", "T201", "UP035",
+]
+# The Hugging Face exporter hands objects straight from `datasets` /
+# `sentence-transformers`, neither of which ships types. `Any` is the honest
+# annotation at that boundary, and the alternative (`object`) buys nothing but
+# makes every attribute access a mypy error.
+"src/dshap/ingest/hf.py" = ["ANN401"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -81,8 +115,28 @@ show_error_codes = true
 pretty = true
 files = ["src"]
 
+# Optional / untyped dependencies. These are imported lazily inside functions so
+# the package stays installable without them; there are no stubs to check, and
+# `dshap_python` is a compiled extension with no .pyi.
+[[tool.mypy.overrides]]
+module = [
+  "uvicorn",
+  "uvicorn.*",
+  "datasets",
+  "datasets.*",
+  "sentence_transformers",
+  "sentence_transformers.*",
+  "pyarrow",
+  "pyarrow.*",
+  "dshap_python",
+]
+ignore_missing_imports = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# Coverage flags deliberately live in CI (`.github/workflows/ci.yml`) rather than
+# `addopts`: `pytest --co` and `pytest -k one_test` must not trip the
+# `fail_under` gate. `fail_under` only applies when `--cov` is actually passed.
 addopts = "-q --strict-markers --strict-config"
 filterwarnings = [
     "error",
@@ -98,3 +152,7 @@ branch = true
 
 [tool.coverage.report]
 exclude_lines = ["if TYPE_CHECKING:", "raise NotImplementedError", "pragma: no cover"]
+# A regression floor, not a target: current coverage is ~79%, and most of the gap
+# is `ingest/hf.py`, which needs the optional `datasets` package to exercise.
+# The gate exists so a new untested module cannot land silently.
+fail_under = 75

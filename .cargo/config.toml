@@ -1,2 +1,19 @@
-[target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))']
-rustflags = ["-C", "target-cpu=native"]
+# Deliberately empty of flags.
+#
+# This file used to set `-C target-cpu=native` for every x86_64/aarch64 build.
+# Two problems, both real:
+#
+#   1. It made CI crash. `Swatinem/rust-cache` restores artifacts built on a
+#      different runner CPU, so rustc died with SIGILL (exit 101) on the clippy
+#      job while compiling `dshap-core`.
+#   2. It made every build machine-specific: binaries compiled on one host can
+#      fault on an older one, and a cached artifact can be wrong for the machine
+#      that reuses it.
+#
+# For local benchmark runs, where the machine does not change mid-measurement,
+# opt in explicitly:
+#
+#     RUSTFLAGS="-C target-cpu=native" cargo run --release --bin <bench>
+#
+# Keep that out of committed configuration: reproducibility of the test suite
+# matters more than the last few percent of a synthetic benchmark.

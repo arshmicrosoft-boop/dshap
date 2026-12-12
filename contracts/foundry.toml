@@ -10,5 +10,9 @@ viaIR = true
 optimizer = true
 
 [dependencies]
+# Both are required: the test suite imports forge-std/Test.sol, and the contracts
+# import @openzeppelin/*. `contracts/lib/` is gitignored, so a clean checkout has
+# neither until they are fetched (CI clones both by tag; see ci.yml).
 openzeppelin-contracts = "github:OpenZeppelin/openzeppelin-contracts@v5.0.0"
+forge-std = "github:foundry-rs/forge-std@v1.9.4"
 

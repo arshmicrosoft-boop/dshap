@@ -208,3 +208,142 @@ def test_prune_endpoint_rejects_fields_that_do_not_match_the_policy(make_csv, tm
             headers=HEADERS,
         )
         assert response.status_code == 400, body
+
+
+# ---------------------------------------------------------------------------
+# Background execution, cancellation, and the proof index
+# ---------------------------------------------------------------------------
+
+
+def _wait_for_status(client, job_id, *, statuses=("completed", "failed"), tries=200):
+    import time
+
+    for _ in range(tries):
+        response = client.get(f"/v1/jobs/{job_id}", headers=HEADERS)
+        assert response.status_code == 200
+        body = response.json()
+        if body["status"] in statuses:
+            return body
+        time.sleep(0.02)
+    raise AssertionError(f"job {job_id} never reached {statuses}: {body}")
+
+
+def test_background_submission_returns_202_and_completes(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv", n=8, dim=3)
+    client = make_client(tmp_path, data_root=data_root)
+
+    response = client.post(
+        "/v1/jobs?background=true", json=payload_for(data), headers=HEADERS
+    )
+    assert response.status_code == 202
+    accepted = response.json()
+    assert accepted["status"] in {"queued", "running"}
+    assert accepted["poll"] == f"/v1/jobs/{accepted['job_id']}"
+
+    final = _wait_for_status(client, accepted["job_id"])
+    assert final["status"] == "completed"
+    assert final["result"]["row_count"] >= 1
+
+    # The artifacts are real, exactly as for the synchronous path.
+    manifest = client.get(f"/v1/jobs/{accepted['job_id']}/manifest", headers=HEADERS)
+    assert manifest.status_code == 200
+    verify_manifest(manifest.json())
+
+
+def test_background_resubmission_of_a_finished_job_is_answered_inline(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv", n=8, dim=3)
+    client = make_client(tmp_path, data_root=data_root)
+
+    first = client.post("/v1/jobs?background=true", json=payload_for(data), headers=HEADERS)
+    _wait_for_status(client, first.json()["job_id"])
+
+    again = client.post("/v1/jobs?background=true", json=payload_for(data), headers=HEADERS)
+    # Already computed: no queueing, the summary comes back immediately.
+    assert again.status_code == 200
+    assert again.json()["reused"] is True
+
+
+def test_cancelling_a_running_job_is_refused(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv", n=8, dim=3)
+    client = make_client(tmp_path, data_root=data_root)
+    accepted = client.post("/v1/jobs?background=true", json=payload_for(data), headers=HEADERS)
+    job_id = accepted.json()["job_id"]
+    _wait_for_status(client, job_id)
+
+    response = client.post(f"/v1/jobs/{job_id}/cancel", headers=HEADERS)
+    assert response.status_code == 409
+    assert "already completed" in response.json()["detail"]
+
+
+def test_cancel_unknown_job_is_404(tmp_path):
+    client = make_client(tmp_path)
+    assert client.post("/v1/jobs/nope/cancel", headers=HEADERS).status_code == 404
+
+
+def test_cancel_marks_a_queued_job_failed(make_csv, tmp_path):
+    """A job cancelled before it starts must not run later under the same id."""
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv", n=8, dim=3)
+    client = make_client(tmp_path, data_root=data_root)
+    app = client.app
+
+    # Submit through the store directly so the job is queued but not enqueued.
+    from dshap.jobs import JobSpec, JobStore
+
+    store: JobStore = app.state.store
+    spec = JobSpec.from_dict(payload_for(data))
+    record = store.submit(spec)
+
+    response = client.post(f"/v1/jobs/{record.job_id}/cancel", headers=HEADERS)
+    assert response.status_code == 200
+    assert response.json()["cancelled"] is True
+    assert client.get(f"/v1/jobs/{record.job_id}", headers=HEADERS).json()["status"] == "failed"
+
+    # Resubmitting the same content re-uses the row and re-runs it (a failed row
+    # is reclaimable), so cancellation is not a permanent tombstone.
+    rerun = client.post("/v1/jobs", json=payload_for(data), headers=HEADERS)
+    assert rerun.status_code == 200
+    assert rerun.json()["status"] == "completed"
+
+
+def test_proof_endpoint_reuses_the_index_and_stays_consistent(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv", n=10, dim=3)
+    client = make_client(tmp_path, data_root=data_root)
+    job_id = client.post("/v1/jobs", json=payload_for(data), headers=HEADERS).json()["job_id"]
+
+    manifest = client.get(f"/v1/jobs/{job_id}/manifest", headers=HEADERS).json()
+    root = manifest["data"]["merkle_root"]
+
+    proofs = {}
+    for row in manifest["rows"]:
+        response = client.get(f"/v1/jobs/{job_id}/proof/{row['row_id']}", headers=HEADERS)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["valid"] is True
+        assert body["merkle_root"] == root
+        assert body["row_sha256"] == row["row_sha256"]
+        proofs[row["row_id"]] = body["proof"]
+
+    # A second pass hits the cached index and returns identical bytes.
+    for row_id, proof in proofs.items():
+        again = client.get(f"/v1/jobs/{job_id}/proof/{row_id}", headers=HEADERS).json()
+        assert again["proof"] == proof
+
+
+def test_proof_for_unknown_row_is_404(make_csv, tmp_path):
+    data_root = tmp_path / "inputs"
+    data_root.mkdir()
+    data = make_csv(name="inputs/data.csv", n=6, dim=2)
+    client = make_client(tmp_path, data_root=data_root)
+    job_id = client.post("/v1/jobs", json=payload_for(data), headers=HEADERS).json()["job_id"]
+    response = client.get(f"/v1/jobs/{job_id}/proof/not-a-row", headers=HEADERS)
+    assert response.status_code == 404

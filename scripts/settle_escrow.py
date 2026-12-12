@@ -1,5 +1,4 @@
-"""
-Automated escrow settlement relayer.
+"""Automated escrow settlement relayer.
 
 Reads a Rust `EscrowPlan` (values + manifest), registers the dataset root in
 `DatasetRegistry`, deploys `VerifiableDataEscrow`, funds it with ERC-20 tokens,
@@ -123,8 +122,7 @@ def register_dataset(
     challenge_duration: int,
     bond_wei: int,
 ) -> str:
-    """
-    Register the dataset root in `DatasetRegistry`.
+    """Register the dataset root in `DatasetRegistry`.
 
     Returns the on-chain `datasetId` (keccak256 of root + sender + timestamp),
     which is what `VerifiableDataEscrow` keys on.

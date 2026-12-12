@@ -81,6 +81,15 @@ def _add_common(parser: argparse.ArgumentParser, *, tabular: bool) -> None:
     else:
         parser.add_argument("--labels", required=True, help="labels .npy or text file")
         parser.add_argument("--k", type=int, default=10, help="neighbourhood size (default: 10)")
+        parser.add_argument(
+            "--backend",
+            choices=("numpy", "rust"),
+            default="numpy",
+            help=(
+                "KNN kernel: 'numpy' (default) or 'rust', which needs the compiled "
+                "dshap-python extension"
+            ),
+        )
         parser.add_argument("--max-queries", type=int, default=None, help="subsample queries")
         parser.add_argument(
             "--query-batch-size",
@@ -238,6 +247,7 @@ def _value_spec(args: argparse.Namespace) -> JobSpec:
                 "k": args.k,
                 "max_queries": args.max_queries,
                 "query_batch_size": args.query_batch_size,
+                "backend": args.backend,
             }
         )
     else:

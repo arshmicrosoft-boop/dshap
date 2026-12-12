@@ -38,7 +38,10 @@ from dshap.ingest import (
     train_validation_split,
 )
 from dshap.ingest.embeddings import train_validation_split_embeddings
+from dshap.knn import BACKENDS as KNN_BACKENDS
 from dshap.knn import knn_shapley
+from dshap.knn.exact import Backend as KNNBackend
+from dshap.lock import LockUnavailableError, exclusive_lock
 from dshap.manifest import (
     ManifestError,
     PayoutPolicy,
@@ -61,6 +64,17 @@ TRUNCATIONS = ("none", "performance", "marginal")
 
 DEFAULT_MAX_ROWS = 1_000_000
 _FALLBACK_MEMORY = 4 * 1024**3
+
+# Upper bounds on the *analytical* knobs. The memory admission check prices the
+# data, not the work: `n_permutations` costs no memory but can occupy the single
+# execution slot for days, and it is part of `config_hash`, so every such request
+# is a distinct job that cannot be deduplicated away. These are deliberately
+# generous (a 10M-permutation run is ~5 days of CPU) but finite, so one request
+# cannot wedge a server.
+MAX_PERMUTATIONS = 10_000_000
+MAX_QUERIES = 10_000_000
+MAX_NEIGHBOURS = 1_000_000
+MAX_WORKERS = 256
 
 
 class JobError(ValueError):
@@ -170,6 +184,8 @@ class JobSpec:
     workers: int = 1
     checkpoint: bool = True
     policy: PayoutPolicy = "shift"
+    backend: str = "numpy"
+    """KNN kernel to use: ``numpy`` (default) or ``rust`` (needs dshap-python)."""
 
     def __post_init__(self) -> None:
         if self.estimator not in ESTIMATORS:
@@ -192,10 +208,19 @@ class JobSpec:
             raise JobError(f"validation_fraction must be in (0, 1), got {self.validation_fraction}")
         if self.max_queries is not None and self.max_queries < 1:
             raise JobError(f"max_queries must be positive, got {self.max_queries}")
+        if self.max_queries is not None and self.max_queries > MAX_QUERIES:
+            raise JobError(f"max_queries must be <= {MAX_QUERIES}, got {self.max_queries}")
         if self.query_batch_size is not None and self.query_batch_size < 1:
             raise JobError(f"query_batch_size must be positive, got {self.query_batch_size}")
         if self.n_permutations < 1:
             raise JobError(f"n_permutations must be positive, got {self.n_permutations}")
+        if self.n_permutations > MAX_PERMUTATIONS:
+            raise JobError(
+                f"n_permutations must be <= {MAX_PERMUTATIONS}, got {self.n_permutations}; "
+                "raise the bound deliberately if you really mean it"
+            )
+        if self.k > MAX_NEIGHBOURS:
+            raise JobError(f"k must be <= {MAX_NEIGHBOURS}, got {self.k}")
         if self.truncation not in TRUNCATIONS:
             raise JobError(f"unknown truncation {self.truncation!r}; choose from {TRUNCATIONS}")
         if not np.isfinite(self.eps) or self.eps <= 0.0:
@@ -204,8 +229,14 @@ class JobSpec:
             raise JobError(f"seed must be non-negative, got {self.seed}")
         if self.workers < 1:
             raise JobError(f"workers must be >= 1, got {self.workers}")
+        if self.workers > MAX_WORKERS:
+            raise JobError(f"workers must be <= {MAX_WORKERS}, got {self.workers}")
         if self.policy not in ("shift", "clamp"):
             raise JobError(f"unknown payout policy {self.policy!r}")
+        if self.backend not in KNN_BACKENDS:
+            raise JobError(f"unknown backend {self.backend!r}; choose from {KNN_BACKENDS}")
+        if self.backend == "rust" and self.estimator != "knn":
+            raise JobError("the rust backend only applies to knn jobs")
 
     def to_dict(self) -> dict[str, object]:
         """Return the public JSON form."""
@@ -228,6 +259,7 @@ class JobSpec:
             "workers": self.workers,
             "checkpoint": self.checkpoint,
             "policy": self.policy,
+            "backend": self.backend,
         }
 
     @classmethod
@@ -302,6 +334,7 @@ class JobSpec:
             workers=integer("workers", 1),
             checkpoint=boolean("checkpoint", True),
             policy=cast(PayoutPolicy, text("policy", "shift") or "shift"),
+            backend=text("backend", "numpy") or "numpy",
         )
 
     def _identity_payload(self) -> dict[str, object]:
@@ -439,9 +472,14 @@ class JobStore:
                 """
             )
 
-    def submit(self, spec: JobSpec) -> JobRecord:
-        """Insert a job, or return the existing job for the same content hash."""
-        digest = spec.config_hash()
+    def submit(self, spec: JobSpec, *, config_hash: str | None = None) -> JobRecord:
+        """Insert a job, or return the existing job for the same content hash.
+
+        ``config_hash`` lets a caller that already computed the content hash
+        avoid reading every input file a second time; it must be the digest of
+        ``spec`` (the API computes it once when queueing a background job).
+        """
+        digest = spec.config_hash() if config_hash is None else config_hash
         with self._connect() as connection:
             existing = connection.execute(
                 "SELECT * FROM jobs WHERE config_hash = ?", (digest,)
@@ -699,11 +737,13 @@ def execute(
             query_batch_size=batch,
             max_queries=spec.max_queries,
             seed=spec.seed,
+            backend=cast(KNNBackend, spec.backend),
         )
         phi = np.asarray(knn_result.phi, dtype=np.float64)
         stderr = np.zeros(knn_train.n, dtype=np.float64)
         diagnostics: dict[str, object] = {
             "branch": knn_result.branch,
+            "backend": knn_result.backend,
             "k": knn_result.k,
             "n_queries": knn_result.n_queries,
             "query_batch_size": knn_result.query_batch_size,
@@ -861,40 +901,21 @@ def _load_result(record: JobRecord, home: Path) -> JobResult:
     )
 
 
-def run_job(
+def _execute_locked(
+    record: JobRecord,
     spec: JobSpec,
     *,
-    home: str | Path | None = None,
-    store: JobStore | None = None,
-    max_memory_bytes: int | None = None,
-    max_rows: int | None = None,
+    registry: JobStore,
+    home: Path,
+    max_memory_bytes: int | None,
+    max_rows: int | None,
 ) -> JobResult:
-    """Submit, execute, and record a job, reusing a completed identical run.
-
-    A ``running`` row left behind by a killed process is reclaimed, because
-    checkpoints are what make that safe: the estimator replays what it can and
-    recomputes the rest from the same seeded streams.
-
-    Raises:
-        JobConflictError: If the recorded job completed between submit and run.
-        JobError, AdmissionError, ManifestError: From validation or execution.
-    """
-    home_path = default_home() if home is None else Path(home)
-    registry = JobStore(home_path) if store is None else store
-    if store is not None and home is None:
-        home_path = registry.home
-    record = registry.submit(spec)
-    if record.status == "completed":
-        return _load_result(record, home_path)
-    # A ``running`` row is what a crash leaves behind. Reclaiming it is the
-    # whole point of checkpoints; the API serialises live execution with a
-    # lock, and identical work is content-addressed, so a duplicate run is
-    # wasteful at worst, never wrong.
+    """Claim, execute, and record one job. Caller holds the run-directory lock."""
     registry.mark_running(record.job_id)
     try:
         result = execute(
             spec,
-            home=home_path,
+            home=home,
             max_memory_bytes=max_memory_bytes,
             max_rows=max_rows,
             config_hash=record.config_hash,
@@ -904,6 +925,60 @@ def run_job(
         raise
     registry.mark_succeeded(record.job_id, result.summary())
     return replace(result, job_id=record.job_id, reused=False)
+
+
+def run_job(
+    spec: JobSpec,
+    *,
+    home: str | Path | None = None,
+    store: JobStore | None = None,
+    max_memory_bytes: int | None = None,
+    max_rows: int | None = None,
+    config_hash: str | None = None,
+) -> JobResult:
+    """Submit, execute, and record a job, reusing a completed identical run.
+
+    Execution is exclusive per job: a lock file in ``runs/<job_id>/`` is held for
+    the duration, so the same content-addressed job cannot be executed twice at
+    once. That matters because the run directory also holds the append-only TMC
+    checkpoint log, which two writers would interleave into a torn record. A
+    ``running`` row left behind by a killed process is still reclaimed -- the
+    kernel drops the lock when the process dies, which is what makes reclaiming
+    safe, and the estimator then replays the checkpoint. A database row alone
+    cannot tell "crashed" from "still working"; the lock can.
+
+    Raises:
+        JobConflictError: If the job already completed, or if another process
+            is currently executing it.
+        JobError, AdmissionError, ManifestError: From validation or execution.
+    """
+    home_path = default_home() if home is None else Path(home)
+    registry = JobStore(home_path) if store is None else store
+    if store is not None and home is None:
+        home_path = registry.home
+    record = registry.submit(spec, config_hash=config_hash)
+    if record.status == "completed":
+        return _load_result(record, home_path)
+
+    lock_path = home_path / "runs" / record.job_id / ".lock"
+    try:
+        with exclusive_lock(
+            lock_path,
+            message=(
+                f"job {record.job_id} is already running in another process; "
+                "wait for it to finish or use a different config to run in parallel"
+            ),
+        ):
+            return _execute_locked(
+                record,
+                spec,
+                registry=registry,
+                home=home_path,
+                max_memory_bytes=max_memory_bytes,
+                max_rows=max_rows,
+            )
+    except LockUnavailableError as exc:
+        raise JobConflictError(str(exc)) from exc
 
 
 def job_spec_from_json(text: str) -> JobSpec:

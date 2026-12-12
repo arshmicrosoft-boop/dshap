@@ -60,19 +60,11 @@ contract EscrowHandler is Test {
 }
 
 contract EscrowInvariantTest is Test {
-    // The vendored forge-std (pulled in transitively by openzeppelin-contracts)
-    // predates `StdInvariant.sol`. Forge discovers handlers by calling
-    // `targetContracts()` on the test contract, so declaring it here is enough —
-    // no need to vendor a newer forge-std just for this.
-    address[] private _targets;
-
-    function targetContracts() public view returns (address[] memory) {
-        return _targets;
-    }
-
-    function _targetContract(address target) internal {
-        _targets.push(target);
-    }
+    // Handler registration goes through forge-std's own `targetContract(address)`
+    // (`StdInvariant` is in `Test`'s inheritance chain). Hand-rolling
+    // `targetContracts()` is not an option: forge-std declares the getter
+    // non-virtual, so a same-named function is both "missing override" and
+    // "overriding a non-virtual function" at once.
 
     MockERC20 internal token;
     DatasetRegistry internal registry;
@@ -135,7 +127,7 @@ contract EscrowInvariantTest is Test {
         vm.stopPrank();
 
         handler = new EscrowHandler(escrow, token, BUDGET, accounts, bpsValues);
-        _targetContract(address(handler));
+        targetContract(address(handler));
     }
 
     /// @notice Solvency + conservation: every token is either still escrowed or

@@ -1,13 +1,17 @@
 [package]
 name = "dshap-python"
 description = "PyO3 bindings for dshap-core: pip-installable Rust engine for Python ML pipelines."
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 license = "Apache-2.0"
 
 [dependencies]
 dshap-core = { path = "../dshap-core" }
-pyo3 = { version = "0.23", features = ["extension-module"] }
+# `abi3-py311` builds one wheel that loads on CPython 3.11 and every later
+# version. Without it maturin emits a `cp312-cp312` wheel and users on 3.11
+# find nothing installable, which is exactly what docs/RELEASING.md promised
+# was not the case.
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311"] }
 numpy = "0.23"
 hex = "0.4"
 serde_json = "1.0"

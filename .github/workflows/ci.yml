@@ -25,7 +25,9 @@ jobs:
       - name: Run Unit, Fuzz & Numerical Invariant Suites
         run: cargo test --all --release
       - name: Cross-Language Merkle Leaf/Root Parity
-        run: cargo test -p dshap-core test_oz_merkle_leaf_encoding test_oz_merkle_root_encoding
+        # `cargo test` takes exactly one filter, so pass a shared prefix rather
+        # than two names (which libtest rejects outright).
+        run: cargo test -p dshap-core test_oz_merkle
 
   stylus-wasm:
     name: Stylus Native Tests & WASM Build
@@ -48,8 +50,30 @@ jobs:
       - name: Type-check the Stylus entrypoints (wasm32)
         run: cargo check -p dshap-stylus --target wasm32-unknown-unknown --features stylus-sdk
 
+  python-quality:
+    name: Python Lint & Types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      # No Rust here on purpose: ruff and mypy only need the third-party imports
+      # that `src/` touches, so the gate stays fast and cannot be blocked by a
+      # toolchain failure. The package is checked from source, not installed.
+      # `astral-sh/setup-uv` has already created and activated .venv (it exports
+      # VIRTUAL_ENV), so `uv venv` here fails with "a virtual environment already
+      # exists". Install into the venv the action made.
+      - name: Install lint and type tools
+        run: uv pip install ruff mypy numpy fastapi pydantic python-multipart
+      - name: Ruff (lint)
+        run: uv run --no-sync ruff check .
+      - name: Mypy (strict)
+        run: uv run --no-sync mypy
+
   python-engine:
-    name: Python Engine (210 Tests)
+    name: Python Engine (pytest + coverage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,8 +92,8 @@ jobs:
         run: |
           uv pip install --force-reinstall --no-deps dist/*.whl
           uv run python -c "import dshap_python; print('dshap_python OK')"
-      - name: Run Pytest
-        run: uv run pytest
+      - name: Run Pytest (with coverage gate)
+        run: uv run pytest --cov=dshap --cov-report=term-missing:skip-covered
 
   solidity-foundry-invariants:
     name: Foundry Contracts & Stateful Fuzzing
@@ -78,8 +102,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
-      # OpenZeppelin contracts are vendored at contracts/lib/openzeppelin-contracts/
-      # No network install required.
+      # `contracts/lib/` is gitignored and `contracts/lib/` is where both
+      # remappings point, so a clean checkout has no dependencies at all.
+      # Fetched by pinned tag rather than through the Soldeer registry: the
+      # registry answers 404 for the `github:` specs used here, and a tag clone
+      # needs no lockfile and no third-party service to be up.
+      - name: Fetch Solidity dependencies (pinned tags)
+        working-directory: ./contracts
+        run: |
+          git clone --depth 1 --branch v5.0.0 https://github.com/OpenZeppelin/openzeppelin-contracts lib/openzeppelin-contracts
+          git clone --depth 1 --branch v1.9.4 https://github.com/foundry-rs/forge-std lib/forge-std
       - name: Run Foundry Unit & Invariant Fuzz Suite
         working-directory: ./contracts
         run: forge test -vvv --fuzz-runs 10000
@@ -87,7 +119,7 @@ jobs:
   build-release-wheels:
     name: Build Wheels (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust-core-and-invariants, python-engine, solidity-foundry-invariants]
+    needs: [rust-core-and-invariants, python-quality, python-engine, solidity-foundry-invariants]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

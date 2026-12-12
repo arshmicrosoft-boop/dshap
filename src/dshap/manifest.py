@@ -459,3 +459,119 @@ def proof_for_row(manifest: Mapping[str, object], row_id: str) -> list[MerklePro
     if target is None:
         raise ManifestError(f"row_id {row_id!r} is not in the manifest")
     return merkle_proof(hashes, target)
+
+
+class ProofIndex:
+    """Inclusion proofs over one manifest, with shared subtree hashing.
+
+    :func:`merkle_proof` recomputes every sibling subtree from the leaf list: one
+    proof costs O(n) hashing and a scan of the whole row list. That is the right
+    trade for ``dshap manifest proof`` (one proof, then exit) and the wrong one
+    for a server, where every ``/proof/{row}`` request would re-parse a manifest
+    that is roughly a hundred megabytes at the documented row cap and then
+    re-scan it to find the row.
+
+    This class resolves ``row_id`` to a leaf position once, hashes the tree once,
+    and answers each subsequent proof in O(log n). Node hashes are memoised so
+    the sibling subtrees shared between proofs are hashed only once.
+
+    Args:
+        row_ids: Row identifiers, in committed order (sorted by ``row_id``).
+        row_sha256: Row hashes, parallel to ``row_ids``.
+        max_cached_leaves: Above this leaf count the memo is disabled and proofs
+            fall back to recomputing subtrees, because a full node table for a
+            very large tree costs more memory than the API can spare.
+
+    Raises:
+        ManifestError: On mismatched lengths, duplicate ids, or malformed hashes.
+    """
+
+    def __init__(
+        self,
+        row_ids: Sequence[str],
+        row_sha256: Sequence[str],
+        *,
+        max_cached_leaves: int = 1 << 18,
+    ) -> None:
+        if len(row_ids) != len(row_sha256):
+            raise ManifestError("row_ids and row_sha256 must have equal lengths")
+        self._row_ids = tuple(row_ids)
+        self._row_hashes = tuple(row_sha256)
+        self._leaves = [_leaf_hash(value) for value in self._row_hashes]
+        self._positions: Mapping[str, int] = {
+            row_id: position for position, row_id in enumerate(self._row_ids)
+        }
+        if len(self._positions) != len(self._row_ids):
+            raise ManifestError("row_ids must be unique")
+        self._cache: dict[tuple[int, int], str] | None = (
+            {} if len(self._leaves) <= max_cached_leaves else None
+        )
+
+    @classmethod
+    def from_manifest(cls, manifest: Mapping[str, object]) -> ProofIndex:
+        """Build an index from a loaded manifest body."""
+        raw_rows = manifest.get("rows")
+        if not isinstance(raw_rows, list):
+            raise ManifestError("rows must be a list")
+        row_ids: list[str] = []
+        hashes: list[str] = []
+        for position, row in enumerate(raw_rows):
+            if not isinstance(row, Mapping):
+                raise ManifestError(f"rows[{position}] is not an object")
+            record = cast(Mapping[object, object], row)
+            row_ids.append(_as_str(record.get("row_id"), "row_id"))
+            hashes.append(_as_str(record.get("row_sha256"), "row_sha256"))
+        return cls(row_ids, hashes)
+
+    @property
+    def n_rows(self) -> int:
+        """Number of committed leaves."""
+        return len(self._leaves)
+
+    @property
+    def root(self) -> str:
+        """The RFC 6962 Merkle root over the committed row hashes."""
+        if not self._leaves:
+            return _sha256_hex(b"")
+        return self._root_range(0, len(self._leaves))
+
+    def row_sha256(self, row_id: str) -> str:
+        """Return the committed hash for ``row_id``."""
+        try:
+            position = self._positions[row_id]
+        except KeyError as exc:
+            raise ManifestError(f"row_id {row_id!r} is not in the manifest") from exc
+        return self._row_hashes[position]
+
+    def proof(self, row_id: str) -> list[MerkleProofStep]:
+        """Return the inclusion proof for ``row_id``."""
+        try:
+            position = self._positions[row_id]
+        except KeyError as exc:
+            raise ManifestError(f"row_id {row_id!r} is not in the manifest") from exc
+        steps: list[MerkleProofStep] = []
+        low, high = 0, len(self._leaves)
+        while high - low > 1:
+            split = low + _split_point(high - low)
+            if position < split:
+                steps.append(MerkleProofStep("right", self._root_range(split, high)))
+                high = split
+            else:
+                steps.append(MerkleProofStep("left", self._root_range(low, split)))
+                low = split
+        # Built root-down; verification walks leaf-up, matching merkle_proof().
+        steps.reverse()
+        return steps
+
+    def _root_range(self, low: int, high: int) -> str:
+        if high - low == 1:
+            return self._leaves[low]
+        if self._cache is not None:
+            cached = self._cache.get((low, high))
+            if cached is not None:
+                return cached
+        split = low + _split_point(high - low)
+        value = _node_hash(self._root_range(low, split), self._root_range(split, high))
+        if self._cache is not None:
+            self._cache[(low, high)] = value
+        return value

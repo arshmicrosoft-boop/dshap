@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-dshap Arbitrum Sepolia Orchestrator
+"""dshap Arbitrum Sepolia Orchestrator
 
 Runs the entire `dshap` settlement protocol lifecycle against live Arbitrum
 Sepolia in under 60 seconds, without manual wallet interaction:
@@ -61,7 +60,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 from pathlib import Path
 from typing import Any
 
@@ -598,10 +596,10 @@ def main() -> int:
         signed = contributor.sign_transaction(claim_tx)
         claim_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
         receipt = w3.eth.wait_for_transaction_receipt(claim_hash.hex(), timeout=120)
-        print(f"    ✗ Double-claim did NOT revert (unexpected!)")
+        print("    ✗ Double-claim did NOT revert (unexpected!)")
     except Exception as e:
         if "AlreadyClaimed" in str(e) or "revert" in str(e).lower():
-            print(f"    ✓ Double-claim correctly reverted on-chain")
+            print("    ✓ Double-claim correctly reverted on-chain")
         else:
             print(f"    ? Double-claim result: {e}")
 

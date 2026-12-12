@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from typing import cast
 
 import numpy as np
 import pytest
@@ -161,3 +162,65 @@ def test_proof_for_row_finds_a_later_row():
 def test_unknown_policy_is_rejected():
     with pytest.raises(ManifestError, match="policy"):
         build_manifest(table_for([1.0]), policy="drop")  # type: ignore[arg-type]
+
+
+# ---------------------------------------------------------------------------
+# ProofIndex: same proofs as merkle_proof(), without re-hashing the tree
+# ---------------------------------------------------------------------------
+
+
+def test_proof_index_matches_merkle_proof_for_every_shape():
+    from dshap.manifest import ProofIndex
+
+    for count in (1, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33):
+        ids = [f"row-{index:03d}" for index in range(count)]
+        hashes = [hashlib.sha256(value.encode()).hexdigest() for value in ids]
+        index = ProofIndex(ids, hashes)
+        assert index.root == merkle_root(hashes)
+        assert index.n_rows == count
+        for position, row_id in enumerate(ids):
+            assert index.proof(row_id) == merkle_proof(hashes, position)
+            assert index.row_sha256(row_id) == hashes[position]
+            assert verify_inclusion(index.row_sha256(row_id), index.proof(row_id), index.root)
+
+
+def test_proof_index_from_manifest_agrees_with_proof_for_row():
+    from dshap.manifest import ProofIndex
+
+    table = table_for([1.0, 2.0, 3.0, 4.0, 5.0])
+    manifest = build_manifest(table)
+    index = ProofIndex.from_manifest(manifest)
+    assert index.root == cast(dict, manifest["data"])["merkle_root"]
+    for row_id in table.row_ids:
+        assert index.proof(row_id) == proof_for_row(manifest, row_id)
+
+
+def test_proof_index_rejects_unknown_rows():
+    from dshap.manifest import ProofIndex
+
+    index = ProofIndex(["a"], [hashlib.sha256(b"a").hexdigest()])
+    with pytest.raises(ManifestError, match="not in the manifest"):
+        index.proof("missing")
+    with pytest.raises(ManifestError, match="not in the manifest"):
+        index.row_sha256("missing")
+
+
+def test_proof_index_rejects_duplicate_or_mismatched_rows():
+    from dshap.manifest import ProofIndex
+
+    digest = hashlib.sha256(b"x").hexdigest()
+    with pytest.raises(ManifestError, match="unique"):
+        ProofIndex(["a", "a"], [digest, digest])
+    with pytest.raises(ManifestError, match="equal lengths"):
+        ProofIndex(["a"], [digest, digest])
+
+
+def test_proof_index_without_cache_still_verifies():
+    """Above the memo limit the index skips caching but stays correct."""
+    from dshap.manifest import ProofIndex
+
+    ids = [f"row-{index}" for index in range(6)]
+    hashes = [hashlib.sha256(value.encode()).hexdigest() for value in ids]
+    index = ProofIndex(ids, hashes, max_cached_leaves=0)
+    for position, row_id in enumerate(ids):
+        assert index.proof(row_id) == merkle_proof(hashes, position)

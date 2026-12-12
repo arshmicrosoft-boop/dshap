@@ -35,6 +35,13 @@ import {IUltraVerifier} from "./IUltraVerifier.sol";
  * now tested against a mock verifier) so the documented nullifier design is
  * not silently deleted in favour of the proof-gated subclass.
  *
+ * Funding is capped at `totalPool`: `deposit()` refuses anything above the
+ * remaining budget, because payouts are computed from the immutable `totalPool`
+ * and this contract has no sweep, so a donation above it could never leave and
+ * would be locked permanently. Rounding dust from
+ * `totalPool * bps / TOTAL_SHAPLEY_BPS` (at most a few wei per claim) stays in
+ * the contract by design.
+ *
  * What *was* fixed here relative to the first draft:
  *  - `SafeERC20` instead of raw `transfer` (USDT/BNB return `void`).
  *  - `nonReentrant` on every state-changing entry point.
@@ -58,6 +65,9 @@ contract AnonymousClaimEscrow is ReentrancyGuard {
     /// @notice Sum of `shapleyBps` across all successful anonymous claims.
     uint256 public totalClaimedBps;
 
+    /// @notice Sum of every `deposit()`, so funding cannot exceed `totalPool`.
+    uint256 public totalDeposited;
+
     /// @notice nullifierHash => spent. Prevents anonymous double-claiming.
     mapping(bytes32 => bool) public nullifierSpent;
 
@@ -76,6 +86,7 @@ contract AnonymousClaimEscrow is ReentrancyGuard {
     error InvalidProof();
     error ExceedsTotalBps();
     error ZeroPayout();
+    error ExceedsTotalPool(uint256 requested, uint256 remaining);
 
     constructor(
         address _verifier,
@@ -131,9 +142,15 @@ contract AnonymousClaimEscrow is ReentrancyGuard {
         emit AnonymousRewardClaimed(nullifierHash, recipient, payout, shapleyBps);
     }
 
-    /// @notice Fund the escrow. Anyone may donate; the budget is immutable.
+    /// @notice Fund the escrow. Anyone may donate, up to the immutable budget.
+    /// @dev Deposits beyond `totalPool` are rejected rather than accepted and
+    ///      stranded: payouts are `totalPool * bps / 10000`, so tokens above the
+    ///      budget could never be claimed and this contract has no sweep.
     function deposit(uint256 amount) external nonReentrant {
         if (amount == 0) revert ZeroPool();
+        uint256 remaining = totalPool - totalDeposited;
+        if (amount > remaining) revert ExceedsTotalPool(amount, remaining);
+        totalDeposited += amount;
         rewardToken.safeTransferFrom(msg.sender, address(this), amount);
         emit Deposited(msg.sender, amount);
     }

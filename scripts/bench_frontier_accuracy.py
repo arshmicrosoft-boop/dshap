@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Measures the accuracy cost of the Quickselect-Abel ``frontier_l`` fast path
+"""Measures the accuracy cost of the Quickselect-Abel ``frontier_l`` fast path
 against the bit-exact KNN-Shapley path.
 
 ``frontier_l=Some(L)`` sorts only the top-L nearest neighbours exactly and

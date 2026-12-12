@@ -18,6 +18,13 @@
 //! `light-poseidon` / `ark-*` appear only as `dev`-dependencies and never enter
 //! the deployed artifact.
 
+// `stylus-proc` expands `#[entrypoint]` and `#[external]` into items that name
+// `alloc::vec::Vec`, and `alloc` is not in the extern prelude unless it is
+// declared. Without this, the wasm32 type-check fails with E0432/E0433
+// ("unresolved import `alloc`") on every entrypoint -- the compiler's own
+// suggestion is to add exactly this line.
+extern crate alloc;
+
 use sha2::{Digest, Sha256};
 
 pub mod fr;
@@ -348,7 +355,11 @@ mod stylus {
             else {
                 return B256::ZERO;
             };
-            B256::from(super::compute_oz_leaf_hash(idx, account.as_slice(), bps))
+            // `Address` is `FixedBytes<20>`; pass the array itself rather than
+            // `as_slice()`, which yields `&[u8]` and does not match the
+            // `&[u8; 20]` parameter. Only the wasm32 build compiles this block,
+            // which is why the mismatch surfaced there and nowhere else.
+            B256::from(super::compute_oz_leaf_hash(idx, &account.0, bps))
         }
 
         /// Hamilton largest-remainder apportionment to exactly `target_bps`.

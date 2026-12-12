@@ -16,8 +16,31 @@ permissions:
   contents: read
 
 jobs:
+  verify:
+    name: Verify the tag before publishing
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      # A tag push publishes to PyPI, and PyPI uploads are immutable: a bad
+      # release cannot be replaced, only yanked. Cheap gates run first so a
+      # broken tag fails here instead of on the index. The extension-specific
+      # tests skip (no compiled `dshap_python` in this job) and are covered by
+      # the `python-engine` job in ci.yml.
+      - name: Sync environment
+        run: uv sync --frozen --extra api --python 3.12
+      - name: Lint, types and tests
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync mypy
+          uv run --no-sync pytest --cov=dshap
+
   publish:
     name: Publish sdist + wheels to PyPI
+    needs: verify
     runs-on: ubuntu-latest
     environment: pypi
     steps:
@@ -27,6 +50,8 @@ jobs:
           python-version: "3.12"
       - name: Build pure-Python sdist (dshap-engine)
         run: pipx run build --sdist
+      # `abi3-py311` in crates/dshap-python/Cargo.toml, so this produces a
+      # single `cp311-abi3` wheel valid for CPython 3.11+.
       - name: Build PyO3 abi3 wheel (dshap-python)
         uses: PyO3/maturin-action@v1
         with:

@@ -3,15 +3,20 @@
 Guided setup for dshap — checks prerequisites, builds the PyO3 extension, and
 verifies everything works before you rely on it.
 
-This is NOT the package build backend (the wheel is built by hatchling +
-maturin; see pyproject.toml). Run it once after cloning:
+Run it once after cloning:
 
-    python setup.py              # interactive; asks before changing anything
-    python setup.py --yes        # non-interactive, accept defaults
-    python setup.py --check-only # report only, change nothing
-    python setup.py --skip-contracts  # skip the Foundry/Noir section
+    python tools/bootstrap.py              # interactive; asks before changing anything
+    python tools/bootstrap.py --yes        # non-interactive, accept defaults
+    python tools/bootstrap.py --check-only # report only, change nothing
+    python tools/bootstrap.py --skip-contracts  # skip the Foundry/Noir section
 
 Exit code is 0 when every required step passes, 1 otherwise.
+
+This file is deliberately *not* named ``setup.py``. The package build backend is
+hatchling (with maturin for the extension) and is configured entirely in
+``pyproject.toml``; a root-level ``setup.py`` makes ``pip install .``,
+``python -m build`` and every editor assume a setuptools build that does not
+exist here. The name is the whole problem, so the name changed.
 """
 
 from __future__ import annotations
@@ -22,11 +27,11 @@ import platform
 import shutil
 import subprocess
 import sys
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
+# This file lives in tools/, so the repository root is one level up.
+ROOT = Path(__file__).resolve().parent.parent
 VENV = ROOT / ".venv"
 DIST = ROOT / "dist"
 CONTRACTS = ROOT / "contracts"

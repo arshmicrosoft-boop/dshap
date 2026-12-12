@@ -396,4 +396,117 @@ contract DatasetRegistryTest is Test {
         assertTrue(registry.isValidDataset(id, root));
         assertFalse(registry.isValidDataset(id, wrongRoot));
     }
+
+    // -------------------------------------------------- abandoned challenges
+
+    /// A resolver that never answers used to lock both bonds and leave the
+    /// dataset unable to pay claims forever. The challenger may now withdraw
+    /// after the resolution deadline, and both bonds come back.
+    function test_abandon_challenge_refunds_both_bonds_after_the_deadline() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+
+        uint256 submitterBefore = submitter.balance;
+        uint256 challengerBefore = challenger.balance;
+
+        // Too early: the resolver still has time to adjudicate.
+        vm.expectRevert(DatasetRegistry.ResolutionWindowActive.selector);
+        vm.prank(challenger);
+        registry.abandonChallenge(id);
+
+        vm.warp(block.timestamp + MIN_DURATION + 1);
+
+        vm.prank(challenger);
+        registry.abandonChallenge(id);
+
+        assertEq(submitter.balance, submitterBefore + MIN_BOND);
+        assertEq(challenger.balance, challengerBefore + MIN_BOND);
+
+        // The record is payable again, and cannot be abandoned twice.
+        assertTrue(registry.isValidDataset(id, ROOT));
+        vm.expectRevert(DatasetRegistry.NotChallenged.selector);
+        vm.prank(challenger);
+        registry.abandonChallenge(id);
+    }
+
+    function test_only_the_challenger_may_abandon() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+        vm.warp(block.timestamp + MIN_DURATION + 1);
+
+        vm.expectRevert(DatasetRegistry.NotChallenger.selector);
+        vm.prank(otherSubmitter);
+        registry.abandonChallenge(id);
+
+        // The submitter must not be able to dismiss a challenge against itself.
+        vm.expectRevert(DatasetRegistry.NotChallenger.selector);
+        vm.prank(submitter);
+        registry.abandonChallenge(id);
+
+        (
+            ,
+            ,
+            ,
+            uint256 deadline,
+            ,
+            DatasetRegistry.RecordState state,
+            address recordedChallenger,
+            uint256 challengerBond
+        ) = registry.datasets(id);
+        assertTrue(uint8(state) == uint8(DatasetRegistry.RecordState.Challenged));
+        assertEq(recordedChallenger, challenger);
+        assertEq(challengerBond, MIN_BOND);
+        // The resolution deadline was set at challenge time and has just passed.
+        assertEq(deadline + 1, block.timestamp);
+    }
+
+    function test_resolver_can_still_adjudicate_before_abandonment() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+        vm.warp(block.timestamp + MIN_DURATION + 1);
+
+        vm.prank(owner); // disputeResolver
+        registry.resolveChallenge(id, true);
+        assertFalse(registry.isValidDataset(id, ROOT));
+
+        // Nothing left to abandon once the record is Invalidated.
+        vm.expectRevert(DatasetRegistry.NotChallenged.selector);
+        vm.prank(challenger);
+        registry.abandonChallenge(id);
+    }
+
+    /// An invalidated root is dead, so the submitter must be able to re-register
+    /// the same content (a corrected dataset) instead of being banned forever by
+    /// the duplicate guard.
+    function test_invalidated_root_can_be_registered_again() public {
+        bytes32 id = _registerAndChallenge(submitter, challenger);
+        vm.prank(owner);
+        registry.resolveChallenge(id, true);
+        assertFalse(registry.isValidDataset(id, ROOT));
+
+        // Warp targets come from the records, not from `block.timestamp`: solc
+        // treats the timestamp as transaction-invariant and the optimizer reuses
+        // one read per function, so `vm.warp(block.timestamp + d)` after an
+        // earlier warp silently re-warps to the same instant. That is exactly
+        // what happened here -- both warps targeted 129602 and the finalize hit
+        // ChallengeWindowActive().
+        (,,, uint256 firstDeadline,,,,) = registry.datasets(id);
+
+        // Advance past the first registration's window so the timestamps differ,
+        // then re-register the same root.
+        vm.warp(firstDeadline + 1);
+        vm.prank(submitter);
+        bytes32 second = registry.registerDataset{value: MIN_BOND}(ROOT, MIN_DURATION);
+        assertTrue(second != id);
+
+        (,,, uint256 secondDeadline,,,,) = registry.datasets(second);
+        vm.warp(secondDeadline + 1);
+        registry.finalizeDataset(second);
+        assertTrue(registry.isValidDataset(second, ROOT));
+    }
+
+    /// A still-live duplicate registration must keep being rejected.
+    function test_live_root_is_still_a_duplicate() public {
+        _registerAndFinalize(submitter);
+        vm.expectRevert(DatasetRegistry.DatasetAlreadyExists.selector);
+        vm.prank(submitter);
+        registry.registerDataset{value: MIN_BOND}(ROOT, MIN_DURATION);
+    }
 }
