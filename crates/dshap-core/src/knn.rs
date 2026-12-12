@@ -357,6 +357,7 @@ pub fn knn_shapley_abel_fast(
     local_phi: &mut [f64], // per-thread Shapley accumulator of length n_u
 ) {
     let n_u = q_dists.len();
+    eprintln!("DIAG kernel n_u={n_u} u={train_u_utilities:?} r0={:?}", ratio.first());
     if n_u == 0 {
         return;
     }
@@ -972,6 +973,11 @@ pub fn knn_shapley_with_utility(
                 // Temporary phi buffer for unique rows, then scatter to
                 // original indices.
                 let mut unique_phi = vec![0.0f64; unique_order.len()];
+                eprintln!(
+                    "DIAG sybil qi={qi} uo={unique_order:?} uu={unique_utils:?} ud={unique_dists:?} k={k} rlen={} uphi_len={}",
+                    ratios.len(),
+                    unique_phi.len()
+                );
 
                 knn_shapley_abel_fast(
                     &unique_dists,
@@ -985,6 +991,7 @@ pub fn knn_shapley_with_utility(
                     &mut unique_phi,
                 );
 
+                eprintln!("DIAG sybil phi={unique_phi:?} keys={:?}", &keys_buf[..unique_order.len()]);
                 // Scatter unique-row phi to original indices.
                 for (pos, &row_idx) in unique_order.iter().enumerate() {
                     phi_sum[row_idx] += unique_phi[pos];
