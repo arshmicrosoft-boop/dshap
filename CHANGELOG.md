@@ -85,10 +85,13 @@ shipped under a tag yet.
   coalesces near-duplicate neighbours per query into mean-utility clusters and
   pays the first-seen member; Rust deduplicates rows once before the recurrence.
   Both zero out clones, neither agrees on the rest (up to ~55% per row on a
-  fixture with exact duplicates). `tests/test_knn_backend.py` asserts the shared
-  contract and pins the numeric divergence as a strict `xfail`, and
-  `docs/SECURITY.md` §14 now says so. Settlement must use one backend end to
-  end. Unifying them is a payout change and needs a deliberate decision.
+  fixture with exact duplicates), and the Rust path additionally loses value:
+  it reports `nu_full = 0.92` while its rows sum to `0.8212`, so ~11% is never
+  allocated. `tests/test_knn_backend.py` asserts the shared contract and pins
+  the numeric divergence *and* the efficiency gap as strict `xfail`s, and
+  `docs/SECURITY.md` §14 spells out the settlement consequence. Unifying them is
+  a payout change and needs a deliberate decision; until then, do not settle
+  Rust-scored `sybil_epsilon` results.
 
 ### Changed
 

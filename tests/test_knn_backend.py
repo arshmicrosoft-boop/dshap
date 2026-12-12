@@ -176,10 +176,36 @@ def test_sybil_paths_agree_on_the_contract_not_on_the_numbers() -> None:
         assert result.phi[10] == 0.0
         assert result.phi[11] == 0.0
 
-    # 2. Each backend conserves efficiency in *its own* game. Comparing NumPy's
-    #    total to Rust's nu_full would be comparing two different games.
-    for result in (numpy_result, rust_result):
-        assert float(result.phi.sum()) == pytest.approx(result.nu_full, abs=1e-9)
+    # 2. NumPy conserves efficiency in *its own* game: it runs the recurrence
+    #    over the coalesced clusters and reports that game's value. (Comparing
+    #    NumPy's total to Rust's nu_full, as the old test did, compares two
+    #    different games.) Rust does not conserve it -- see the xfail below.
+    assert float(numpy_result.phi.sum()) == pytest.approx(numpy_result.nu_full, abs=1e-9)
+
+
+@requires_rust
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Value goes missing on the Rust sybil path: it reports nu_full for the "
+        "full set but scores only the deduplicated rows, so sum(phi)=0.8212 "
+        "against nu_full=0.92 on this fixture (~11% unallocated). That is an "
+        "accounting defect, not a rounding artifact -- settlement built on it "
+        "would under-pay the pool. See docs/SECURITY.md #14."
+    ),
+)
+def test_rust_sybil_path_conserves_efficiency() -> None:
+    """Σφ must equal the value the backend reports it distributed.
+
+    Efficiency is the axiom that makes payouts settle: if the reported nu_full
+    is higher than what the rows were awarded, the difference is lost. NumPy
+    satisfies this; Rust currently does not when dedup is active.
+    """
+    train, labels, queries, query_labels = _sybil_fixture()
+    rust_result = knn_shapley(
+        train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="rust"
+    )
+    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-9)
 
 
 @requires_rust
