@@ -47,14 +47,14 @@ pub fn compute_oz_leaf_hash(index: u64, account: &[u8; 20], bps: u64) -> [u8; 32
     // Inner: keccak256(abi.encode(...))
     let inner: [u8; 32] = {
         let mut hasher = Keccak256::new();
-        hasher.update(&encoded);
+        hasher.update(encoded);
         hasher.finalize().into()
     };
 
     // Outer: keccak256(inner) — double-hashed leaf
     let leaf: [u8; 32] = {
         let mut hasher = Keccak256::new();
-        hasher.update(&inner);
+        hasher.update(inner);
         hasher.finalize().into()
     };
     leaf
@@ -123,9 +123,16 @@ fn build_oz_proofs(leaves: &[[u8; 32]]) -> Vec<Vec<[u8; 32]>> {
         levels.push(next_level);
     }
 
-    // For each leaf, walk up the tree collecting sibling hashes
+    // For each leaf, walk up the tree collecting sibling hashes.
+    //
+    // Both loops index deliberately: `pos` walks the tree while `leaf_idx`
+    // addresses a *different* array (`proofs`), and `level_idx` addresses
+    // `levels` from the inside of that walk. Rewriting either as an iterator
+    // would need the index anyway (clippy's own suggestion reintroduces it).
+    #[allow(clippy::needless_range_loop)]
     for leaf_idx in 0..n {
         let mut pos = leaf_idx;
+        #[allow(clippy::needless_range_loop)]
         for level_idx in 0..levels.len() - 1 {
             let current_level = &levels[level_idx];
             let is_left = pos % 2 == 0;
@@ -196,9 +203,9 @@ pub fn build_derivation_witness(
     // Derive datasetRoot from the (account, bps) pairs
     let mut derived_root_hasher = Sha256::new();
     for &(index, account, bps) in entries.iter() {
-        derived_root_hasher.update(&index.to_be_bytes());
+        derived_root_hasher.update(index.to_be_bytes());
         derived_root_hasher.update(account);
-        derived_root_hasher.update(&bps.to_be_bytes());
+        derived_root_hasher.update(bps.to_be_bytes());
     }
     let derived_root = derived_root_hasher.finalize().into();
 

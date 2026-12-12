@@ -20,7 +20,7 @@ use rayon::prelude::*;
 /// is almost always poisoned data or label leakage, not genuine utility.
 /// Rejecting early prevents publishing a fake LARP result.
 fn apply_score_clamp(
-    phi: &mut Vec<f64>,
+    phi: &[f64],
     score_clamp: Option<f64>,
 ) -> Result<()> {
     // Checked even when the clamp is disabled: a NaN or infinite Shapley value
@@ -41,7 +41,7 @@ fn apply_score_clamp(
     if phi.is_empty() {
         return Ok(());
     }
-    let mut sorted = phi.clone();
+    let mut sorted = phi.to_vec();
     // total_cmp is a total order on f64 (NaN included), so this cannot panic.
     sorted.sort_by(f64::total_cmp);
     let median_phi = sorted[sorted.len() / 2];
@@ -620,8 +620,8 @@ pub fn knn_shapley_with_utility(
 
     if n < k {
         // Additive branch.
-        let mut phi = additive_shapley(train_targets, &q_targets, k, kernel);
-        apply_score_clamp(&mut phi, score_clamp)?;
+        let phi = additive_shapley(train_targets, &q_targets, k, kernel);
+        apply_score_clamp(&phi, score_clamp)?;
         let nu_full: f64 = phi.iter().sum();
         return Ok(KNNShapleyResult {
             phi,
@@ -986,8 +986,8 @@ pub fn knn_shapley_with_utility(
         }
     }
 
-    let mut phi: Vec<f64> = phi_sum.iter().map(|v| v / m as f64).collect();
-    apply_score_clamp(&mut phi, score_clamp)?;
+    let phi: Vec<f64> = phi_sum.iter().map(|v| v / m as f64).collect();
+    apply_score_clamp(&phi, score_clamp)?;
     let nu_full = full_total / m as f64;
 
     Ok(KNNShapleyResult {
@@ -1438,7 +1438,7 @@ mod tests {
     #[test]
     fn score_clamp_rejects_non_finite_values_instead_of_panicking() {
         let mut phi = vec![1.0, f64::NAN, 2.0];
-        let err = apply_score_clamp(&mut phi, None).expect_err("NaN must be rejected");
+        let err = apply_score_clamp(&phi, None).expect_err("NaN must be rejected");
         assert!(format!("{err}").contains("non-finite"));
     }
 }
