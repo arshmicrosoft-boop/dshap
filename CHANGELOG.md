@@ -96,6 +96,16 @@ shipped under a tag yet.
   returned an all-zero `phi` next to a non-zero `nu_full`. It now means what it
   looks like: exact duplicates (distance zero) are removed, everything else is
   kept.
+- **The Abel kernel sorted scratch buffers sized for the full row count.** The
+  deduplicated path hands `knn_shapley_abel_fast` buffers allocated once for the
+  whole training set, but plays a smaller game (`n_unique < n`) and reuses those
+  buffers across queries. The kernel packed the keys and then sorted the *whole*
+  buffer, so stale keys from the previous query were dragged into the current
+  game: row indices appeared twice, the payout collapsed onto a single row
+  (`phi = [1.0, 0, 0, 0]` against `nu_full = 0.5`) and Efficiency broke while
+  still returning a plausible total. Every read and sort is now confined to
+  `keys[..n_unique]`, and a regression test drives the kernel through
+  deliberately dirtied oversized buffers.
 - **The two KNN backends implemented Sybil resistance differently.** NumPy
   coalesced near-duplicate *neighbours per query* into mean-utility clusters;
   Rust deduplicated *rows* once, before the recurrence. Same flag, two
@@ -105,7 +115,9 @@ shipped under a tag yet.
   clone scores zero — so both backends agree row for row, `nu_full` is
   `nu(D_unique)` (the game the values were computed on), and Efficiency is exact.
   The two strict `xfail`s that pinned the old divergence are now passing parity
-  tests.
+  tests, held to `rtol=1e-7` — the floor imposed by the Rust kernel packing
+  distances as `f32` for its single-comparison sort — while efficiency and the
+  zero clone payout are asserted at `1e-12` on each backend independently.
 
 ### Changed
 

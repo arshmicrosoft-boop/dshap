@@ -22,6 +22,15 @@ requires_rust = pytest.mark.skipif(
     reason="compiled dshap-python extension not installed; CI builds it before pytest",
 )
 
+# The Rust kernel packs ``(distance, row_index)`` into one ``u64`` so it can
+# sort with a single comparison, and distances are packed as ``f32``. The two
+# engines can therefore only agree exactly up to f32 distance resolution: two
+# rows closer than that may be ordered differently. That is the parity budget
+# on the deduplicated path. Every *axiom* (efficiency, clone payout) is still
+# asserted at 1e-12 per backend.
+_SYBIL_RTOL = 1e-7
+_SYBIL_ATOL = 1e-9
+
 
 def _dataset(n: int = 40, m: int = 9, dim: int = 4, classes: int = 3, seed: int = 0):
     rng = np.random.default_rng(seed)
@@ -221,11 +230,14 @@ def test_sybil_epsilon_rejects_negative_and_non_finite() -> None:
 
 @requires_rust
 def test_parity_holds_with_sybil_dedup() -> None:
-    """Both backends must now agree row for row on the dedup path.
+    """Both backends must agree row for row on the dedup path.
 
-    They did not before: NumPy coalesced near-duplicate *neighbours per query*
-    while Rust deduplicated *rows* once up front. Same flag, different estimator,
-    up to ~55% per-row divergence on this fixture.
+    They did not before. NumPy coalesced near-duplicate *neighbours per query*
+    while Rust deduplicated *rows* once up front: same flag, different
+    estimator, up to ~55% per-row divergence on this fixture. Behind that, the
+    Rust kernel also sorted a buffer sized for the *full* row count while the
+    game was only the unique rows, so stale keys from the previous query were
+    pulled into the game and payouts were scattered onto the wrong rows.
     """
     train, labels, queries, query_labels = _sybil_fixture()
     numpy_result = knn_shapley(
@@ -235,12 +247,19 @@ def test_parity_holds_with_sybil_dedup() -> None:
         train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="rust"
     )
 
-    np.testing.assert_allclose(rust_result.phi, numpy_result.phi, rtol=1e-9, atol=1e-9)
-    assert rust_result.nu_full == pytest.approx(numpy_result.nu_full, abs=1e-9)
+    np.testing.assert_allclose(
+        rust_result.phi, numpy_result.phi, rtol=_SYBIL_RTOL, atol=_SYBIL_ATOL
+    )
+    assert rust_result.nu_full == pytest.approx(numpy_result.nu_full, abs=1e-12)
 
-    # Efficiency holds on both: nothing is left unallocated.
+    # Efficiency holds on both: nothing is left unallocated. This is the defect
+    # this work exists for -- the Rust backend used to return sum(phi) = 0.8162
+    # against nu_full = 0.92, silently stranding ~11% of the payout.
     for result in (numpy_result, rust_result):
-        assert float(result.phi.sum()) == pytest.approx(result.nu_full, abs=1e-9)
+        assert float(result.phi.sum()) == pytest.approx(result.nu_full, abs=1e-12)
+        # Clones are paid exactly nothing.
+        assert result.phi[10] == 0.0
+        assert result.phi[11] == 0.0
 
 
 @requires_rust
@@ -253,8 +272,12 @@ def test_parity_holds_with_sybil_epsilon_zero() -> None:
     rust_result = knn_shapley(
         train, labels, queries, query_labels, k=5, sybil_epsilon=0.0, backend="rust"
     )
-    np.testing.assert_allclose(rust_result.phi, numpy_result.phi, rtol=1e-9, atol=1e-9)
-    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-9)
+    np.testing.assert_allclose(
+        rust_result.phi, numpy_result.phi, rtol=_SYBIL_RTOL, atol=_SYBIL_ATOL
+    )
+    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-12)
+    assert rust_result.phi[10] == 0.0
+    assert rust_result.phi[11] == 0.0
 
 
 @requires_rust
@@ -271,5 +294,7 @@ def test_parity_holds_with_sybil_epsilon_and_no_duplicates() -> None:
     rust_result = knn_shapley(
         train, labels, queries, query_labels, k=4, sybil_epsilon=1e-6, backend="rust"
     )
-    np.testing.assert_allclose(rust_result.phi, numpy_result.phi, rtol=1e-9, atol=1e-9)
-    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-9)
+    np.testing.assert_allclose(
+        rust_result.phi, numpy_result.phi, rtol=_SYBIL_RTOL, atol=_SYBIL_ATOL
+    )
+    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-12)
