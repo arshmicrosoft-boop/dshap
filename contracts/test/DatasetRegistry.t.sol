@@ -481,14 +481,23 @@ contract DatasetRegistryTest is Test {
         registry.resolveChallenge(id, true);
         assertFalse(registry.isValidDataset(id, ROOT));
 
-        // Advance past the challenge window of the first registration so the
-        // timestamps differ, then re-register the same root.
-        vm.warp(block.timestamp + MIN_DURATION + 1);
+        // Warp targets come from the records, not from `block.timestamp`: solc
+        // treats the timestamp as transaction-invariant and the optimizer reuses
+        // one read per function, so `vm.warp(block.timestamp + d)` after an
+        // earlier warp silently re-warps to the same instant. That is exactly
+        // what happened here -- both warps targeted 129602 and the finalize hit
+        // ChallengeWindowActive().
+        (,,, uint256 firstDeadline,,,,) = registry.datasets(id);
+
+        // Advance past the first registration's window so the timestamps differ,
+        // then re-register the same root.
+        vm.warp(firstDeadline + 1);
         vm.prank(submitter);
         bytes32 second = registry.registerDataset{value: MIN_BOND}(ROOT, MIN_DURATION);
         assertTrue(second != id);
 
-        vm.warp(block.timestamp + MIN_DURATION + 1);
+        (,,, uint256 secondDeadline,,,,) = registry.datasets(second);
+        vm.warp(secondDeadline + 1);
         registry.finalizeDataset(second);
         assertTrue(registry.isValidDataset(second, ROOT));
     }
