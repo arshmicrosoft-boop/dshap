@@ -114,4 +114,53 @@ contract AnonymousClaimEscrowTest is Test {
         inputs[3] = bytes32(uint256(uint160(recipient)));
         inputs[4] = bytes32(bps);
     }
+
+    // ------------------------------------------------------------- funding
+
+    /// Deposits above the immutable pool would be unreachable: payouts are
+    /// `totalPool * bps / 10000` and this contract has no sweep, so the surplus
+    /// could never leave. Reject it at the door instead of stranding it.
+    function test_deposit_rejects_more_than_the_pool() public {
+        token.mint(address(0xBEEF), 10 ether);
+
+        vm.startPrank(address(0xBEEF));
+        token.approve(address(escrow), 10 ether);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                AnonymousClaimEscrow.ExceedsTotalPool.selector, 1 ether, 0
+            )
+        );
+        escrow.deposit(1 ether);
+        vm.stopPrank();
+
+        assertEq(escrow.totalDeposited(), POOL);
+        assertEq(token.balanceOf(address(escrow)), POOL);
+    }
+
+    /// A second donor may top up only what is missing, and the cap is enforced
+    /// against the running total rather than a single call.
+    function test_deposit_allows_topping_up_to_the_pool() public {
+        // Unfunded instance with room for exactly one more deposit.
+        AnonymousClaimEscrow partial = new AnonymousClaimEscrow(
+            address(verifier),
+            address(token),
+            DATASET_ROOT,
+            DATASET_ID,
+            POOL
+        );
+
+        token.mint(address(0xBEEF), 2 * POOL);
+        vm.startPrank(address(0xBEEF));
+        token.approve(address(partial), 2 * POOL);
+        partial.deposit(POOL / 2);
+        partial.deposit(POOL / 2);
+        vm.expectRevert(
+            abi.encodeWithSelector(AnonymousClaimEscrow.ExceedsTotalPool.selector, 1, 0)
+        );
+        partial.deposit(1);
+        vm.stopPrank();
+
+        assertEq(partial.totalDeposited(), POOL);
+        assertEq(token.balanceOf(address(partial)), POOL);
+    }
 }

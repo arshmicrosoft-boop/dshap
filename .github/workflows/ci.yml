@@ -48,8 +48,29 @@ jobs:
       - name: Type-check the Stylus entrypoints (wasm32)
         run: cargo check -p dshap-stylus --target wasm32-unknown-unknown --features stylus-sdk
 
+  python-quality:
+    name: Python Lint & Types
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          python-version: "3.12"
+      # No Rust here on purpose: ruff and mypy only need the third-party imports
+      # that `src/` touches, so the gate stays fast and cannot be blocked by a
+      # toolchain failure. The package is checked from source, not installed.
+      - name: Install lint and type tools
+        run: |
+          uv venv --python 3.12
+          uv pip install ruff mypy numpy fastapi pydantic python-multipart
+      - name: Ruff (lint)
+        run: uv run --no-sync ruff check .
+      - name: Mypy (strict)
+        run: uv run --no-sync mypy
+
   python-engine:
-    name: Python Engine (210 Tests)
+    name: Python Engine (pytest + coverage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,8 +89,8 @@ jobs:
         run: |
           uv pip install --force-reinstall --no-deps dist/*.whl
           uv run python -c "import dshap_python; print('dshap_python OK')"
-      - name: Run Pytest
-        run: uv run pytest
+      - name: Run Pytest (with coverage gate)
+        run: uv run pytest --cov=dshap --cov-report=term-missing:skip-covered
 
   solidity-foundry-invariants:
     name: Foundry Contracts & Stateful Fuzzing
@@ -78,8 +99,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@v1
-      # OpenZeppelin contracts are vendored at contracts/lib/openzeppelin-contracts/
-      # No network install required.
+      # `contracts/lib/` is gitignored: OpenZeppelin is pinned in
+      # contracts/foundry.toml under [dependencies] and resolved by Soldeer.
+      # Without this step a clean checkout has no @openzeppelin/ remapping.
+      - name: Install Solidity dependencies (Soldeer)
+        working-directory: ./contracts
+        run: forge soldeer install
       - name: Run Foundry Unit & Invariant Fuzz Suite
         working-directory: ./contracts
         run: forge test -vvv --fuzz-runs 10000
@@ -87,7 +112,7 @@ jobs:
   build-release-wheels:
     name: Build Wheels (${{ matrix.os }})
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [rust-core-and-invariants, python-engine, solidity-foundry-invariants]
+    needs: [rust-core-and-invariants, python-quality, python-engine, solidity-foundry-invariants]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

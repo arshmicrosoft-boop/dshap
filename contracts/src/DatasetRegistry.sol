@@ -21,6 +21,10 @@ import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol
  *    resolveChallenge(datasetId, upheld)     (disputeResolver)
  *        -> upheld:   state Invalidated. Submitter's bond forfeited to challenger.
  *        -> rejected: state Finalized.   Challenger's bond forfeited to submitter.
+ *    abandonChallenge(datasetId)             (challenger, after the deadline)
+ *        -> state Finalized. Both bonds refunded, because no adjudication ever
+ *           arrived. Without this the resolver's silence would lock both bonds
+ *           and leave the dataset permanently unpayable.
  *
  * A root is payable **only** when `finalized && !invalidated && !challenged`.
  * Anything else returns false from `isValidDataset`, which is what the escrow
@@ -78,6 +82,7 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
         bool indexed upheld
     );
     event DatasetFinalized(bytes32 indexed datasetId, address indexed finalizer);
+    event ChallengeAbandoned(bytes32 indexed datasetId, address indexed challenger);
     event DatasetInvalidated(
         bytes32 indexed datasetId,
         address indexed resolver,
@@ -98,6 +103,8 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
     error ChallengeWindowClosed();
     error NotChallenged();
     error OnlyResolver();
+    error NotChallenger();
+    error ResolutionWindowActive();
     error TransferFailed();
     error ZeroAddress();
 
@@ -214,6 +221,12 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
             record.state = RecordState.Invalidated;
             emit DatasetResolved(datasetId, msg.sender, true);
 
+            // An invalidated root is no longer a duplicate: the submitter forfeited
+            // the bond and the record is dead. Keeping the "seen" flag would ban the
+            // root for that submitter forever, which also blocks a corrected
+            // re-registration of the same content.
+            delete _rootSeenForSubmitter[record.root][record.submitter];
+
             // Submitter's bond is forfeited to the challenger.
             uint256 submitterBond = record.bondAmount;
             if (submitterBond != 0) {
@@ -256,6 +269,55 @@ contract DatasetRegistry is Ownable, ReentrancyGuard {
                 if (!ok) revert TransferFailed();
                 emit BondRefunded(datasetId, submitter, submitterBond);
             }
+        }
+    }
+
+    /**
+     * @notice Withdraw a challenge that the resolver never adjudicated.
+     *
+     * @dev `challengeDataset` re-uses `challengeDeadline` as the *resolution*
+     *      deadline. If the resolver stays silent past it, this contract has no
+     *      other way to release the funds: the submitter's bond and the
+     *      challenger's counter-bond would both sit in the contract forever and
+     *      the record would remain `Challenged`, which makes `isValidDataset`
+     *      false and reverts every legitimate claim on that dataset.
+     *
+     *      Only the challenger may withdraw (the submitter must not be able to
+     *      cancel a challenge against itself), and only after the deadline. Both
+     *      bonds are refunded -- the outcome is neutral, because nobody
+     *      adjudicated -- and the record returns to `Finalized`.
+     *
+     *      Griefing cost is unchanged: opening a challenge already costs
+     *      `minChallengeBond` and already blocks claims for
+     *      `minChallengeDuration`. Abandoning only returns what was posted.
+     */
+    function abandonChallenge(bytes32 datasetId) external nonReentrant {
+        DatasetRecord storage record = datasets[datasetId];
+        if (record.registeredAt == 0) revert DatasetNotFound();
+        if (record.state != RecordState.Challenged) revert NotChallenged();
+        if (msg.sender != record.challenger) revert NotChallenger();
+        if (block.timestamp <= record.challengeDeadline) revert ResolutionWindowActive();
+
+        record.state = RecordState.Finalized;
+        record.challengeDeadline = 0;
+        emit ChallengeAbandoned(datasetId, msg.sender);
+
+        uint256 challengerBond = record.challengerBond;
+        record.challengerBond = 0;
+        uint256 submitterBond = record.bondAmount;
+        record.bondAmount = 0;
+
+        if (submitterBond != 0) {
+            address submitter = record.submitter;
+            (bool ok, ) = payable(submitter).call{value: submitterBond}("");
+            if (!ok) revert TransferFailed();
+            emit BondRefunded(datasetId, submitter, submitterBond);
+        }
+        if (challengerBond != 0) {
+            address challenger = record.challenger;
+            (bool ok, ) = payable(challenger).call{value: challengerBond}("");
+            if (!ok) revert TransferFailed();
+            emit BondRefunded(datasetId, challenger, challengerBond);
         }
     }
 

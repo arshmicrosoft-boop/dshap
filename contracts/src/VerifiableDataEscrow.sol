@@ -58,6 +58,9 @@ contract VerifiableDataEscrow is ReentrancyGuard {
     bytes32 public immutable datasetRoot;
     bytes32 public immutable payoutRoot;
     IERC20 public immutable payoutToken;
+    /// @notice Exact token amount this escrow distributes. `deposit()` requires
+    ///         the balance to increase by exactly this much, so
+    ///         `totalBudget * bps / TOTAL_BPS` is always funded.
     uint256 public immutable totalBudget;
     uint256 public immutable expiryTimestamp;
     uint256 public immutable gracePeriod;
@@ -135,6 +138,7 @@ contract VerifiableDataEscrow is ReentrancyGuard {
     error ZeroBudget();
     error InvalidExpiry();
     error NothingToSweep();
+    error UnexpectedDepositAmount(uint256 expected, uint256 received);
 
     constructor(
         address _registry,
@@ -244,8 +248,22 @@ contract VerifiableDataEscrow is ReentrancyGuard {
         if (msg.sender != depositor) revert Unauthorized();
         if (isDeposited) revert AlreadyDeposited();
 
-        isDeposited = true;
+        // Verify the *received* amount, not the requested one. With a
+        // fee-on-transfer or rebasing token the escrow would otherwise hold less
+        // than the immutable `totalBudget` that every payout is computed from,
+        // `isDeposited` would latch forever (there is no top-up path), and the
+        // last claimants' transfers would revert -- leaving part of the budget
+        // deliverable only by the depositor after the grace period. Rejecting
+        // such a token up front is the honest failure: this escrow pays in a
+        // fixed-supply ERC-20.
+        uint256 before = payoutToken.balanceOf(address(this));
         payoutToken.safeTransferFrom(depositor, address(this), totalBudget);
+        uint256 received = payoutToken.balanceOf(address(this)) - before;
+        if (received != totalBudget) {
+            revert UnexpectedDepositAmount(totalBudget, received);
+        }
+
+        isDeposited = true;
         emit Deposited(depositor, totalBudget);
     }
 

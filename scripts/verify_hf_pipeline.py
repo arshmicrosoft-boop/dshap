@@ -17,9 +17,8 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import numpy as np
 
-from dshap.ingest.hf import HfDatasetSpec, write_jsonl, export_embeddings
+from dshap.ingest.hf import HfDatasetSpec, export_embeddings, write_jsonl
 from dshap.knn.exact import knn_shapley
-
 
 # --- Synthetic IMDB-like data ------------------------------------------------
 POSITIVE = [
@@ -125,7 +124,7 @@ result = knn_shapley(
 elapsed = time.perf_counter() - t0
 phi = np.asarray(result.phi)
 
-print(f"\n=== KNN-Shapley Results ===")
+print("\n=== KNN-Shapley Results ===")
 print(f"nu_full      : {result.nu_full:.6f}")
 print(f"phi_sum      : {phi.sum():.6f}")
 print(f"phi range    : [{phi.min():.6f}, {phi.max():.6f}]")
@@ -134,7 +133,7 @@ print(f"elapsed      : {elapsed:.3f}s")
 print(f"branch       : {result.branch}")
 
 # --- First-seen dedup check --------------------------------------------------
-print(f"\n=== First-seen dedup (clones should get ~0 phi) ===")
+print("\n=== First-seen dedup (clones should get ~0 phi) ===")
 clone_phi = phi[-100:]
 source_phi = phi[:100:2]
 print(f"clone phi max |abs|: {np.max(np.abs(clone_phi)):.2e}")
@@ -144,7 +143,7 @@ print(f"sources positive   : {np.all(source_phi > 0)}")
 
 # --- Verdict ----------------------------------------------------------------
 nu_full = result.nu_full
-print(f"\n=== Verdict ===")
+print("\n=== Verdict ===")
 if 0.70 <= nu_full <= 0.95:
     print(f"PASS: nu_full={nu_full:.4f} is non-trivial (semantic signal present)")
 else:

@@ -1,159 +1,228 @@
-# dshap — Data Provenance, Exact KNN-Shapley Valuation & On-Chain Escrow
+# dshap
 
-**`dshap`** is a three-layer protocol (Rust + Python/PyO3 + Solidity) for dataset
-provenance and contributor payout calculation on labeled or scored datasets.
-It combines a bounded-memory streaming Merkle engine (`dshap-core`), a Python
-data valuation engine (`dshap-engine`), PyO3 bindings (`dshap-python`), and
-Solidity escrow contracts (`contracts/`).
+**Data valuation you can settle on-chain.** `dshap` computes Shapley-value
+attribution for dataset rows — how much each row is worth to a model — and emits
+a canonical, Merkle-committed payout manifest that a contributor can prove
+against and an escrow contract can pay out from.
 
-## Verified Results
+Three layers, each usable on its own:
 
-| Layer | Tests | Coverage |
+| Layer | Language | What it does |
 | :--- | :--- | :--- |
-| **Layer 1a: Rust Core** | 59 / 59 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
-| **Layer 1b: Rust Stylus WASM** | 45 / 45 | BN254 Fr Montgomery arithmetic, Poseidon t=3/RF=8/RP=57 parity vs `light-poseidon`, OZ/RFC6962 Merkle, spot-check error codes, ABI word narrowing |
-| **Layer 2: Python & PyO3** | 210 / 210 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, BFT $\alpha$-trimmed mean, Sybil dedup |
-| **Layer 3: Solidity & Fuzz** | 86 / 86 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, Stylus interop fallback, Poseidon gas baseline |
+| `dshap-core` | Rust | Streaming Merkle ingestion, blocked-distance KNN-Shapley kernels, OpenZeppelin-compatible proofs |
+| `dshap-engine` | Python | Job orchestration, estimators (exact / TMC / KNN), manifests, pruning, local HTTP API |
+| `contracts/` | Solidity | `DatasetRegistry` (bonded challenges), `VerifiableDataEscrow`, `AnonymousClaimEscrow` |
 
-**Total: 400 passing tests.** See [`BENCHMARKS.md`](BENCHMARKS.md) for measured
-Poseidon ($10^5$ gas on EVM) and `MerkleProof.verify` gas profiles, plus the
-pending Stylus live-deployment column.
+The Python package is pure Python and installs with no toolchain. The Rust
+kernel and the contracts are optional and additive: without them everything
+still works, only slower and without on-chain settlement.
 
-## Key Implementation Findings
+## Quickstart
 
-### 1. Efficiency conservation $\neq$ correct distribution
+```bash
+pip install -e .          # numpy only; no Rust, no Foundry
+dshap demo                # exact vs Monte Carlo on a synthetic game
+```
 
-We implemented and benchmarked a Quickselect-Abel "tail factorization"
-(`frontier_l`) that sorts only the top $L$ neighbours and allocates the residual
-uniformly over the unsorted tail, promising $O(N + L\log L)$ per query.
+Value a real CSV through the public job API — this is
+[`examples/01_quickstart.py`](examples/01_quickstart.py), which prints a ranking
+and then verifies its own manifest:
 
-It conserves Efficiency exactly ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$),
-which made it tempting. But measured against the exact path it produced
-**141%–333% relative $L^2$ error** on individual contributor payouts, with
-top-1% ranking overlap near **0.57** (essentially random). A correct total is
-not evidence of a correct distribution. The approximation is retained behind an
-explicitly-named parameter so the negative result stays reproducible
-(`scripts/bench_frontier_accuracy.py`); it is not reachable from the documented
-API.
+```bash
+python examples/01_quickstart.py
+```
 
-### 2. Thread-local scratch leakage in parallel kernels
+```text
+rows valued      : 30
+permutations     : 200
+efficiency error : 1.110e-16
+rank        row_id         phi
+   1    row-000021      0.0565
+...
+manifest         : /tmp/.../manifest.json
+merkle root      : d605e1e0af1c7d18c27f826237434eddc0762ea5f7f54838b2829e9282e43028
+payout bps total : 10000 (must be 10000)
+```
 
-`knn_shapley_with_utility` uses `rayon::map_init` whose per-thread scratch
-state is **reused across items**. The per-query $\phi$ accumulator was never
-cleared, so every query's result carried the running total of all earlier
-queries that thread had handled. On a 4,000 $\times$ 400 $\times$ 64d run the
-Efficiency invariant $\sum\phi$ came out as **5.05 / 2.50 / 0.795** for
-1 / 2 / 4 threads; the correct value is **0.195**.
+From the command line:
 
-Tests missed it because they use one query per batch. Fixed by zeroing the
-accumulator per query in both kernel branches, plus a regression test
-(`multi_query_results_do_not_depend_on_batch_size`) that forces a 2-thread pool
-and compares `batch=m` against `batch=1`. Verified to fail before the fix
-($\phi[0]$: 0.1496 vs 0.0160) and pass after.
+```bash
+# Exact KNN-Shapley over embeddings (needs .npy vectors + labels)
+dshap value knn --data vectors.npy --labels labels.npy --k 10 --manifest out.json
 
-### 3. Cross-language Merkle parity
+# Truncated Monte Carlo over a tabular model
+dshap value tmc --data dataset.csv --label-column label --permutations 200
 
-The Rust bridge (`compute_oz_leaf_hash`, `oz_hash_pair`) implements OpenZeppelin's
-double-hashed leaf standard
-`keccak256(bytes.concat(keccak256(abi.encode(index, account, bps))))`
-and sorted-pair hashing. Outputs are pinned byte-for-byte to Solidity-computed
-constants in `test_oz_merkle_leaf_encoding` / `test_oz_merkle_root_encoding`,
-so bridge-generated proofs settle on-chain without hash mismatches.
+# Anyone can check the artifact, offline, with no trust in the producer
+dshap manifest verify --manifest out.json
+dshap manifest proof  --manifest out.json --index 0
+```
+
+`dshap --help` lists every command; `dshap serve` exposes the same jobs over a
+loopback-only HTTP API (`docs/API.md` for the request schema).
+
+## Installing the optional layers
+
+```bash
+# Rust KNN kernel, ~8-10x faster on large inputs, byte-identical results
+pip install maturin
+maturin develop --release --manifest-path crates/dshap-python/Cargo.toml
+dshap value knn --data v.npy --labels l.npy --backend rust   # opt in explicitly
+
+# Contracts: 10,000-run stateful fuzzing
+cd contracts && forge soldeer install && forge test --fuzz-runs 10000
+```
+
+One command does the prerequisite check, the extension build and a smoke test:
+`python tools/bootstrap.py` (`--check-only` to just report).
+
+## What is verified
+
+Run it yourself; these are the numbers from a clean checkout of this commit.
+
+| Suite | Command | Result |
+| :--- | :--- | :--- |
+| Python engine | `pytest` | **248 passed**, 5 skipped¹ — **78.6%** branch coverage |
+| Lint | `ruff check .` | clean |
+| Types | `mypy` (strict) | clean, 28 modules |
+| Rust core | `cargo test --all --release` | 113 `#[test]` functions, efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
+| Stylus WASM | `cargo test -p dshap-stylus` | 45 of those tests: BN254/Poseidon parity, Merkle verification, ABI narrowing |
+| Solidity | `forge test --fuzz-runs 10000` | 97 test functions: stateful invariants, reentrancy, double-claim, fee-on-transfer tokens, bonded-challenge lifecycle |
+
+¹ The 5 skipped tests exercise the compiled `dshap_python` extension and skip
+when it is absent. With `maturin develop` they run too.
+
+The Rust and Solidity suites run in CI (`rust-core-and-invariants`,
+`stylus-wasm`, `solidity-foundry-invariants`) rather than here: counts are of
+declared tests, not a local run. Python coverage is gated at 75% in CI so an
+untested module cannot land silently.
+
+## How the numbers hold up
+
+Three findings from building this, each with a regression test.
+
+**1. Conserving the total does not mean distributing it correctly.** A
+Quickselect-Abel "tail factorization" sorted only the top *L* neighbours and
+spread the residual uniformly. It reproduced efficiency exactly
+($\sum\phi = \nu_{\text{full}}$ to $10^{-16}$) and still produced **141%-333%**
+relative $L^2$ error on individual payouts with top-1% ranking overlap near
+**0.57**. It is kept only as a named parameter and
+`scripts/bench_frontier_accuracy.py` reproduces the negative result; the
+documented API cannot reach it.
+
+**2. A parallel kernel leaked state between queries.** `rayon::map_init` reuses
+per-thread scratch across items, and the per-query accumulator was never
+cleared. On 4,000×400×64d, $\sum\phi$ came out as **5.05 / 2.50 / 0.795** at
+1 / 2 / 4 threads instead of **0.195**. The tests all ran one query per batch,
+so nothing caught it. Both branches now zero the accumulator per query, pinned by
+`multi_query_results_do_not_depend_on_batch_size`.
+
+**3. Proofs must match the chain byte for byte.** The bridge implements
+OpenZeppelin's double-hashed leaf
+(`keccak256(bytes.concat(keccak256(abi.encode(index, account, bps))))`) and
+sorted-pair hashing, pinned against Solidity-computed constants in
+`test_oz_merkle_leaf_encoding` / `test_oz_merkle_root_encoding`. A one-byte
+disagreement here is not a rounding error; it is a claim that reverts on-chain.
 
 ## Performance
 
-Measured via `scripts/bench_vs_python.py` — same process, same data, median of
-multiple runs. Absolute times vary with machine load; ratios are what matter.
+`scripts/bench_vs_python.py`, same process, same data, median of several runs.
+Ratios are stable; absolute times depend on the machine.
 
-| Workload | Scale | Vectorized NumPy | `dshap-core` (Rust) | Speedup |
+| Workload | Scale | Vectorized NumPy | `dshap-core` | Speedup |
 | :--- | :--- | :---: | :---: | :---: |
-| Exact KNN-Shapley | $4{,}000\times400\times64$d | $0.180$ s | $0.019$ s | **9.7$\times$** |
-| Exact KNN-Shapley | $25{,}000\times500\times64$d | $1.870$ s | $0.235$ s | **7.9$\times$** |
-| Streaming Merkle ingest | $10^6$ rows (92.5 MB) | $1.390$ s | $0.137$ s | **10.1$\times$** |
+| Exact KNN-Shapley | 4,000×400×64d | 0.180 s | 0.019 s | **9.7×** |
+| Exact KNN-Shapley | 25,000×500×64d | 1.870 s | 0.235 s | **7.9×** |
+| Streaming Merkle ingest | 10⁶ rows (92.5 MB) | 1.390 s | 0.137 s | **10.1×** |
 
-The ingestion row is I/O-bound and swings between roughly 3.7$\times$ and 10.1$\times$
-depending on page-cache state. The 10.1$\times$ / 673 MB/s figure is the
-cache-warm median over interleaved trials.
+Ingestion is I/O-bound and swings between roughly 3.7× and 10.1× with page-cache
+state. See [`BENCHMARKS.md`](BENCHMARKS.md) for gas profiles.
 
 ## Architecture
 
 ```text
-Layer 1: Rust Core (crates/dshap-core)
-├── knn.rs: dgemm blocked distances, bit-packed u64 sort, 4 Shapley kernels
-├── merkle.rs: O(log N) RFC 6962 SHA-256 & OZ Keccak-256 accumulator
-├── provenance/bridge.rs: Hamilton 10,000 bps apportionment, OZ Merkle proofs
-└── provenance/stream.rs: streaming ingestion & checkpoint frontier
+Layer 1  Rust core (crates/dshap-core)
+├── knn.rs                 blocked-distance dgemm, bit-packed u64 sort, 4 Shapley kernels
+├── merkle.rs              O(log N) RFC 6962 SHA-256 and OpenZeppelin Keccak-256 trees
+├── provenance/bridge.rs   Hamilton 10,000-bps apportionment, OZ inclusion proofs
+└── provenance/stream.rs   streaming ingestion, resumable checkpoint frontier
 
-Layer 2: Python Engine (src/dshap + crates/dshap-python)
-├── knn/exact.py: Python/Rust KNN-Shapley interface
-├── consensus/bft.py: alpha-trimmed mean BFT validator aggregation
-└── examples/bittensor_validator_hook.py: 4-stage subnet validator pipeline
+Layer 2  Python engine (src/dshap) + PyO3 (crates/dshap-python)
+├── knn/exact.py           exact KNN-Shapley; NumPy or Rust backend, never a silent fallback
+├── exact.py, tmc.py       exhaustive oracle (n <= 16), truncated Monte Carlo
+├── aggregate.py           alpha-trimmed mean across validators, Hamilton bps settlement
+├── manifest.py            canonical bytes, Merkle root, offline verification
+├── jobs.py, lock.py       job store, admission control, cross-process exclusive lock
+└── api.py                 loopback API: bounded bodies, path containment, cancellation
 
-Layer 3: Smart Contracts (contracts/src)
-├── DatasetRegistry.sol: bonded challenge window, two-step dispute resolution
-├── VerifiableDataEscrow.sol: SafeERC20, ReentrancyGuard, BitMaps, OZ Merkle
-│   └── 10-arg ctor: immutable `stylusVerifier` + `STYLUS_GAS_DENOMINATOR=2`
-│   bounded `try/catch` + `MerkleProof.verify` fallback (see `StylusInterop.t.sol`)
-├── ZkVerifiableDataEscrow.sol: IUltraVerifier gate over [datasetRoot, payoutRoot]
-├── AnonymousClaimEscrow.sol: Poseidon nullifier anonymous claim escrow
-├── contracts/test/bench/PoseidonSolidity.sol: generated EVM baseline
-│   (122,684 gas hash2 / 118,121 core / 4,727 table fill)
-└── crates/dshap-stylus: Rust WASM crate — verify_rfc6962_proof,
-    apportion_hamilton_bps, poseidon2_hash, poseidon_merkle_verify,
-    verify_single_contribution (see `stylus-wasm` CI job)
+Layer 3  Contracts (contracts/src)
+├── DatasetRegistry.sol          bonded challenge window, abandonable challenges
+├── VerifiableDataEscrow.sol     SafeERC20 + ReentrancyGuard + BitMaps, OZ Merkle proofs,
+│                                immutable Stylus verifier with bounded try/catch fallback
+├── ZkVerifiableDataEscrow.sol   IUltraVerifier gate over [datasetRoot, payoutRoot]
+└── AnonymousClaimEscrow.sol     Poseidon nullifier anonymous claims, capped at the pool
+
+crates/dshap-stylus   Rust WASM: verify_rfc6962_proof, apportion_hamilton_bps,
+                      poseidon2_hash, verify_single_contribution
 ```
 
 ## Verification
 
 ```bash
-# 1. Rust core (59 tests)
-cargo test --all --release
-
-# 2. Rust Stylus WASM verification primitives (45 tests)
-cargo test -p dshap-stylus
-cargo clippy -p dshap-stylus --all-targets -- -D warnings
-# Stylus WASM gate compile-check (CI only; Windows/MSVC cannot link stylus-sdk):
-cargo check -p dshap-stylus --target wasm32-unknown-unknown --features stylus-sdk
-
-# 3. Python engine & PyO3 bindings (210 tests)
-pytest
-
-# 4. Solidity contracts + 10,000-run stateful fuzzing (86 tests)
-cd contracts && forge test -vvv --fuzz-runs 10000
-
-# 5. Measured gas baselines (regenerate, do not hand-edit)
-python scripts/gen_poseidon_solidity.py --check
-forge test --match-contract PoseidonSolidityTest -vv   # prints 122,684 / 118,121 / 4,727
-forge test --match-contract GasProfileTest -vv          # prints MerkleProof.verify per depth
+python tools/bootstrap.py                  # prerequisites + extension build + smoke test
+python -m pytest                           # engine (coverage gate is CI-only)
+python -m ruff check . && python -m mypy
+cargo test --all --release                 # Rust core
+cd contracts && forge soldeer install && forge test -vvv --fuzz-runs 10000
+python scripts/gen_poseidon_solidity.py --check   # measured gas baselines, never hand-edited
 ```
 
-# 6. Live Arbitrum Sepolia (burner wallet only; keys never committed)
-`python scripts/orchestrate_arbitrum_sepolia.py` writes raw receipts to
-`benchmarks/artifacts/`; `BENCHMARKS.md` quotes `gasUsed` from those files.
+Live Arbitrum Sepolia runs use `scripts/orchestrate_arbitrum_sepolia.py` with a
+burner key from the environment; raw receipts land in `benchmarks/artifacts/`
+and `BENCHMARKS.md` quotes `gasUsed` from those files.
 
-## Scope & Limitations
+## Scope and limitations
 
-* **Task fit**: KNN-Shapley evaluates marginal utility against a labeled,
-  scored, or preference-annotated validation set. For unlabeled raw
-  web-scraping workloads, pair `dshap` with a domain quality scorer or the
-  4-stage pipeline in `examples/bittensor_validator_hook.py`.
-* **Challenge governance**: `registerDataset` enforces a permissionless payable
-  bond and timelocked challenge window (`isValidDataset` requires
-  `finalized && !invalidated && !challenged`). Dispute resolution is mediated
-  by a configurable `disputeResolver` (defaulting to the owner) — this is a
-  timelock + skin-in-the-game gate, not a decentralized dispute court.
-* **ZK derivation gate**: `ZkVerifiableDataEscrow` extends `VerifiableDataEscrow`
-  with `verifyShapleyProof` over `[datasetRoot, payoutRoot]` via `IUltraVerifier`.
-  The verifier is trusted; a malicious verifier that always returns `true`
-  reduces the contract to the parent escrow. A Noir circuit for the derivation
-  proof is implemented at `zk/shapley_derivation/src/main.nr` with a Rust
-  witness generator in `crates/dshap-core/src/zk.rs` (BN254 Poseidon hash,
-  OpenZeppelin sorted-pair Merkle verification, integer backward recurrence).
-* **Embedding assumption**: Exact KNN-Shapley operates in representation space.
-  If two contributors submit semantically identical data paraphrased differently,
-  or embeddings are computed by an untrusted client rather than a deterministic
-  pipeline, the $L_2$ norm window in first-seen deduplication can be bypassed.
+* **Task fit.** KNN-Shapley scores marginal utility against a labeled, scored or
+  preference-annotated validation set. For unlabeled web-scrape data, pair it
+  with a domain quality scorer — see `examples/bittensor_validator_hook.py`.
+* **Challenge governance.** `registerDataset` enforces a payable bond and a
+  timelocked challenge window; disputes are adjudicated by a configurable
+  `disputeResolver` (default: the owner). This is a timelock plus
+  skin-in-the-game gate, not a decentralized court.
+* **Unaudited.** The contracts are pre-1.0 and have not been audited. Do not
+  deposit real value. See [`SECURITY.md`](SECURITY.md).
+* **Trusted verifier.** `ZkVerifiableDataEscrow` trusts its `IUltraVerifier`; a
+  verifier that always returns `true` reduces the contract to the parent escrow.
+  The Noir circuit lives at `zk/shapley_derivation/src/main.nr` with a Rust
+  witness generator in `crates/dshap-core/src/zk.rs`.
+* **Embedding space.** Exact KNN-Shapley sees representation space. Paraphrased
+  duplicates, or embeddings from an untrusted client, can slip past the $L_2$
+  norm window in first-seen deduplication.
+
+## Status
+
+Pre-1.0 (`0.1.0`). While the version is `0.x`, the `dshap` Python package's
+public surface — the CLI commands, `JobSpec`/`run_job`, and the manifest schema —
+may change in a minor release; [`CHANGELOG.md`](CHANGELOG.md) records every
+break. The **manifest schema and the contract ABIs are the stable interface**:
+manifests written today stay verifiable, and deployed escrows keep working,
+because changing either would strand funds.
+
+## Documentation
+
+| Document | Contents |
+| :--- | :--- |
+| [`docs/MATH.md`](docs/MATH.md) | Estimators, invariants, error bounds |
+| [`docs/MANIFEST.md`](docs/MANIFEST.md) | Canonical manifest schema, Merkle construction, payout rules |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | Module boundaries and data flow |
+| [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model and hardening rules |
+| [`SECURITY.md`](SECURITY.md) | How to report a vulnerability |
+| [`docs/API.md`](docs/API.md) | HTTP API schema |
+| [`docs/PRIOR_ART.md`](docs/PRIOR_ART.md) | What this builds on, and what it does not claim |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Development setup and the bar for a PR |
+| [`CHANGELOG.md`](CHANGELOG.md) | What changed, and why |
 
 ## License
 
-Licensed under the **Apache License, Version 2.0** (`LICENSE`).
+Apache License 2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

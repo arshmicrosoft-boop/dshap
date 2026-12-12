@@ -1,0 +1,25 @@
+# Keep the build context to source. Without this, `COPY . .` overlays the host's
+# .venv, target/ and node_modules on top of the ones created inside the image,
+# which silently breaks every later step.
+.venv/
+target/
+**/target/
+dist/
+build/
+out/
+**/out/
+cache/
+contracts/lib/
+node_modules/
+**/__pycache__/
+**/*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.git/
+.github/
+.arena/
+*.egg-info/

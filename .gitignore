@@ -43,8 +43,9 @@ tmp_check*
 .env
 *.proptest-regressions
 
-# playwright mcp artifacts
+# playwright / browser automation artifacts
 .playwright-mcp/
+.playwright-cli/
 
 # huggingface / experiment scratch
 .hf-cache/

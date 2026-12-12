@@ -172,7 +172,10 @@ pub fn verify_inclusion(
                 "proof hash is not a SHA-256 digest".to_string(),
             ));
         }
-        let sibling_arr: [u8; 32] = sibling.try_into().unwrap();
+        // Length is checked above, so this copy is infallible; `try_into()`
+        // would have needed an unwrap on a value that came off the wire.
+        let mut sibling_arr = [0u8; 32];
+        sibling_arr.copy_from_slice(&sibling);
         state = match step.side.as_str() {
             "left" => node_hash(&sibling_arr, &state),
             "right" => node_hash(&state, &sibling_arr),

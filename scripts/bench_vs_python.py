@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Generates a live Rust vs. Python Markdown benchmark table for README.md.
+"""Generates a live Rust vs. Python Markdown benchmark table for README.md.
 
 Benchmarks:
   1. Dataset ingestion + Merkle commitment (1M rows)
@@ -84,8 +83,7 @@ def bench_ingestion(num_lines: int = 1_000_000) -> tuple[float, float, float]:
 def bench_knn_shapley(
     n_train: int = 4_000, n_val: int = 400, dim: int = 64, k: int = 10
 ) -> tuple[float, float]:
-    """
-    Benchmark two implementations side by side:
+    """Benchmark two implementations side by side:
 
     1. Vectorized NumPy (dshap.knn.exact.knn_shapley) — the honest baseline.
     2. Rust exact KNN-Shapley via PyO3 bindings (knn_shapley_py).
@@ -186,7 +184,7 @@ def bench_knn_shapley_large(
 def main() -> None:
     size_mb, py_ing, rs_ing = bench_ingestion()
     np_knn, rs_knn = bench_knn_shapley()
-    n_train, n_val, dim, k = 4_000, 400, 64, 10
+    n_train, n_val, dim = 4_000, 400, 64
 
     np_knn_large, rs_knn_large = bench_knn_shapley_large()
     n_train_large, n_val_large = 25_000, 500

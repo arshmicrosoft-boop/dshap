@@ -1,0 +1,104 @@
+# Changelog
+
+Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html), with the
+pre-1.0 caveat below.
+
+While the version is `0.x`, a **minor** bump may break the `dshap` Python API
+(CLI flags, `JobSpec`, helper signatures). Every such break is listed here.
+Two things are treated as stable even pre-1.0, because changing them strands
+funds or invalidates artifacts: **the manifest schema** and **the contract
+ABIs**.
+
+## [Unreleased]
+
+Everything below is from the pre-release hardening review. Nothing here has
+shipped under a tag yet.
+
+### Fixed
+
+- **Hugging Face ingest produced environment-dependent row hashes.** Row hashes
+  used BLAKE3 when the PyO3 extension happened to be built and silently fell back
+  to SHA-256 otherwise, so the *same dataset* produced different row hashes — and
+  a different manifest root — depending on the machine. `record_hash_hex` is now
+  unconditionally SHA-256 over the canonical content fields, matching
+  `ingest/hashing.py` and the on-chain verifiers. No algorithm fallback: one
+  record identity, everywhere.
+- **Silent estimator fallback.** `backend="rust"` used to fall back to NumPy when
+  the extension was not importable, which turned a deployment mistake into
+  quietly different (slower, and in edge cases differently rounded) results. It
+  now raises. `Backend`/`BACKENDS`, `rust_backend_available()` and the
+  `dshap value knn --backend` flag make the choice explicit.
+- **Concurrent jobs could interleave on one state directory.** A cross-process
+  advisory lock (`src/dshap/lock.py`) now guards execution; the loser gets
+  `JobConflictError` (HTTP `409`) immediately instead of blocking or corrupting
+  the store.
+- **Unvalidated numeric bounds.** Row counts, dimensions, `k`, permutation
+  counts and budget values are validated against named constants before any
+  allocation.
+- **`ProofIndex` disagreed with `merkle_proof` for some tree sizes.** The range
+  walk built leaves top-down instead of leaf-up. Parity is now tested at
+  `n ∈ {1, 2, 3, 5, 8, 17, 37, 64, 100}`.
+- **KNN kernel: NaN handling and duplicate-norm dedup.** `knn.rs` now clamps with
+  a total order (`f32::total_cmp`) so NaN scores cannot make the sort
+  non-deterministic, dedups the norm window with `BTreeMap`, documents the f32
+  key, and rejects `n > u32::MAX` instead of truncating. `merkle.rs` builds
+  parent buffers with `copy_from_slice` rather than per-byte writes.
+- **`VerifiableDataEscrow.deposit()` accepted fee-on-transfer tokens.** A token
+  that takes a cut in transit latched an escrow whose balance was smaller than
+  its accounting. The deposit now requires the exact expected amount and reverts
+  with `UnexpectedDepositAmount(expected, received)`.
+- **`AnonymousClaimEscrow` could be funded past its pool.** Deposits are capped
+  at `totalDeposited`; over-funding reverts with `ExceedsTotalPool(requested,
+  remaining)`.
+- **`DatasetRegistry` challenges could be held hostage.** A challenger who never
+  resolved their challenge kept a dataset unfinalizable forever. Added
+  `abandonChallenge()` (challenger-only, resolution-window-only, refunds both
+  bonds) with `NotChallenger`, `ResolutionWindowActive` and `NotChallenged`
+  errors; upholding a challenge now also clears a duplicate root so the dataset
+  can be re-registered.
+
+### Added
+
+- **Coverage gate** at 75% (branch coverage is currently ~79%), enforced in CI.
+- **Python lint and type gates** in CI: `ruff check .` and `mypy --strict` are
+  now blocking, and both are clean.
+- **`?background=true`** on `POST /v1/jobs` returns `202` with a `poll` handle;
+  `POST /v1/jobs/{id}/cancel` cancels queued work (running work answers `409`,
+  because in-process numeric loops have no cancellation point).
+- **`config_hash` passthrough** on job summaries, so a resubmitted config is
+  recognisable as the same run.
+- Tests for fee-on-transfer deposits, escrow over-funding, challenge
+  abandonment, HF row hashing, backend dispatch, lock contention, `ProofIndex`
+  parity and the API additions.
+- `examples/01_quickstart.py`, a 30-second end-to-end path.
+- `SECURITY.md`, `CONTRIBUTING.md`, `docs/API.md`, this file.
+- `.dockerignore`, and a Dockerfile that actually builds: the previous one
+  copied `Cargo.lock` from directories that do not contain one and ran `pytest`
+  outside the virtualenv its dependencies were installed into.
+- CI installs Solidity dependencies via `forge soldeer install`; the job claimed
+  OpenZeppelin was vendored, but `contracts/lib/` is gitignored.
+
+### Changed
+
+- `setup.py` moved to `tools/bootstrap.py`. It was never a setuptools entry
+  point — the wheel is built by hatchling — but its name made `pip install .`,
+  `python -m build` and most editors assume a setuptools build that does not
+  exist. `ROOT` now resolves one level up.
+- The README's test counts were stale (it claimed 210 Python tests; the runnable
+  suite collects 253, of which 248 pass and 5 skip without the compiled
+  extension) and it documented a module that does not exist (`src/dshap/consensus/bft.py`; validator aggregation lives in
+  `src/dshap/aggregate.py`). Counts are now per-suite and reproducible.
+- `LockUnavailable` renamed to `LockUnavailableError` for consistency with the
+  rest of the error hierarchy.
+- Lint scoping: `examples/`, `scripts/`, `tools/` and `benchmarks/` relax the
+  demo-code rules (docstring shape, `assert`, line length) but still enforce the
+  defect-catching ones (`F`, `E9`).
+
+## [0.1.0] — unreleased
+
+Initial pre-release: Rust core (KNN-Shapley kernels, RFC 6962 and OpenZeppelin
+Merkle trees, streaming ingest), Python engine (exact / TMC / KNN estimators,
+manifests, pruning, validator aggregation, local API), PyO3 bindings, Stylus
+WASM verification crate, and the Solidity registry/escrow contracts with
+stateful invariant fuzzing.

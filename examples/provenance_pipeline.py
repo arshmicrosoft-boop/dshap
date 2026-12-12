@@ -1,5 +1,4 @@
-"""
-End-to-end provenance pipeline example.
+"""End-to-end provenance pipeline example.
 
 Demonstrates the complete flow:
 1. Stream a dataset through the Rust engine with checkpointed Merkle roots

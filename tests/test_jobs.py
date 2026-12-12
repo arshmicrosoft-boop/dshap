@@ -7,6 +7,7 @@ import pytest
 
 from dshap.jobs import (
     AdmissionError,
+    JobConflictError,
     JobError,
     JobSpec,
     JobStore,
@@ -224,3 +225,128 @@ def test_invalid_combinations_are_rejected(make_csv):
                 "model": "pickle",
             }
         )
+
+
+# ---------------------------------------------------------------------------
+# Cross-process exclusion
+# ---------------------------------------------------------------------------
+#
+# Two processes that submit the same spec share one run directory. The values
+# file survives that (atomic rename), but the TMC checkpoint is an append-only
+# log, so two writers can interleave a torn record. The run-directory lock is
+# what makes "one executor per job" true instead of merely likely.
+
+
+def test_lock_module_refuses_a_second_holder(tmp_path):
+    from dshap.lock import LockUnavailableError, exclusive_lock
+
+    path = tmp_path / "job" / ".lock"
+    with exclusive_lock(path), pytest.raises(LockUnavailableError), exclusive_lock(path):
+        pytest.fail("second acquisition must not succeed")
+    # Released on exit, so the next holder gets it.
+    with exclusive_lock(path):
+        pass
+
+
+def test_lock_message_is_propagated(tmp_path):
+    from dshap.lock import LockUnavailableError, exclusive_lock
+
+    path = tmp_path / ".lock"
+    with (
+        exclusive_lock(path),
+        pytest.raises(LockUnavailableError, match="custom detail"),
+        exclusive_lock(path, message="custom detail"),
+    ):
+        pass
+
+
+def test_concurrent_run_of_one_job_is_refused(make_csv, tmp_path):
+    from dshap.lock import exclusive_lock
+
+    data = make_csv(n=8, dim=2)
+    spec = tmc_spec(data)
+    home = tmp_path / "home"
+    store = JobStore(home)
+    record = store.submit(spec)
+
+    lock_path = home / "runs" / record.job_id / ".lock"
+    with exclusive_lock(lock_path), pytest.raises(JobConflictError, match="already running"):
+        run_job(spec, home=home)
+
+    # The refused attempt must not leave the job stranded as failed.
+    assert JobStore(home).get(record.job_id).status in {"queued", "running"}
+
+    # Once the lock is free the same job runs and is recorded as completed.
+    result = run_job(spec, home=home)
+    assert result.reused is False
+    assert JobStore(home).get(record.job_id).status == "completed"
+
+
+def test_a_crashed_run_is_still_reclaimable(make_csv, tmp_path):
+    """A killed process leaves a ``running`` row but no lock, so it can resume."""
+    data = make_csv(n=8, dim=2)
+    spec = tmc_spec(data, checkpoint=True)
+    home = tmp_path / "home"
+    store = JobStore(home)
+    record = store.submit(spec)
+    store.mark_running(record.job_id)  # simulate a crash mid-run
+
+    result = run_job(spec, home=home)
+    assert result.table.n >= 1
+    assert JobStore(home).get(record.job_id).status == "completed"
+
+
+def test_two_distinct_jobs_run_fine_in_sequence(make_csv, tmp_path):
+    data = make_csv(n=8, dim=2)
+    home = tmp_path / "home"
+    first = run_job(tmc_spec(data, n_permutations=10), home=home)
+    second = run_job(tmc_spec(data, n_permutations=12), home=home)
+    assert first.job_id != second.job_id
+    assert not (home / "runs" / first.job_id / ".lock").is_dir()
+
+
+# ---------------------------------------------------------------------------
+# Analytical parameter bounds
+# ---------------------------------------------------------------------------
+#
+# Admission control prices memory. It does not price *time*, and n_permutations
+# is free in memory terms while costing an unbounded amount of CPU in the single
+# execution slot. These knobs are therefore bounded explicitly.
+
+
+@pytest.mark.parametrize(
+    "overrides, field",
+    [
+        ({"n_permutations": 10**9}, "n_permutations"),
+        ({"n_permutations": 0}, "n_permutations"),
+        ({"workers": 10_000}, "workers"),
+    ],
+)
+def test_absurd_tmc_parameters_are_rejected(make_csv, overrides, field):
+    data = make_csv(n=8, dim=2)
+    with pytest.raises(JobError, match=field):
+        tmc_spec(data, **overrides)
+
+
+def test_absurd_knn_parameters_are_rejected(make_embeddings):
+    vectors, labels = make_embeddings(n=8, dim=3)
+    payload = {
+        "estimator": "knn",
+        "data": str(vectors),
+        "labels": str(labels),
+        "max_queries": 10**9,
+    }
+    with pytest.raises(JobError, match="max_queries"):
+        JobSpec.from_dict(payload)
+
+    payload["max_queries"] = None
+    payload["k"] = 10**7
+    with pytest.raises(JobError, match="k must be"):
+        JobSpec.from_dict(payload)
+
+
+def test_reasonable_parameters_still_validate(make_csv):
+    data = make_csv(n=8, dim=2)
+    spec = tmc_spec(data, n_permutations=10_000, workers=4)
+    assert spec.n_permutations == 10_000
+    assert spec.workers == 4

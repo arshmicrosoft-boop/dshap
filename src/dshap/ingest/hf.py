@@ -5,7 +5,7 @@ library and exports them into the standard dshap benchmark manifest format:
 
     {
         "row_id": "row-000000",
-        "content_hash": "<blake3 hex>",
+        "content_hash": "<sha256 hex>",
         "embedding": null,
         "label": 1,
         "timestamp": 1718000000,
@@ -34,22 +34,29 @@ from typing import Any
 
 import numpy as np
 
-try:
-    import dshap_python as _dshap_rust  # type: ignore[import-untyped]
-except Exception:  # pragma: no cover - extension not built in some envs
-    _dshap_rust = None
 
+def record_hash_hex(data: bytes) -> str:
+    """Record identity for one exported row: SHA-256 over its canonical bytes.
 
-def _blake3_hex(data: bytes) -> str:
-    """BLAKE3 hex digest via the Rust binding, SHA-256 as a deterministic fallback."""
-    if _dshap_rust is not None:
-        return _dshap_rust.blake3_hex(data)  # type: ignore[attr-defined]
+    This digest is what the payout Merkle tree commits to, so it must be a
+    function of the data alone -- never of the local environment. An earlier
+    version used the optional PyO3 extension's BLAKE3 with a silent SHA-256
+    fallback, which meant the *same dataset* produced different row hashes (and
+    therefore a different manifest root) depending on whether the extension
+    happened to be built. A manifest root that changes with the machine is not a
+    commitment.
+
+    SHA-256 also matches ``dshap.ingest.hashing.record_sha256`` (the CSV and
+    embeddings paths) and the RFC 6962 / on-chain verifiers, which only
+    understand SHA-256. There is deliberately no algorithm fallback here: one
+    record identity, everywhere.
+    """
     return hashlib.sha256(data).hexdigest()
 
 
-def _require_datasets() -> object:
+def _require_datasets() -> Any:
     try:
-        import datasets  # type: ignore[import-untyped]
+        import datasets
     except ImportError as exc:
         raise ImportError(
             "Hugging Face ingestion requires the 'datasets' package. "
@@ -58,9 +65,9 @@ def _require_datasets() -> object:
     return datasets
 
 
-def _require_sentence_transformers() -> object:
+def _require_sentence_transformers() -> Any:
     try:
-        from sentence_transformers import SentenceTransformer  # type: ignore[import-untyped]
+        from sentence_transformers import SentenceTransformer
     except ImportError as exc:
         raise ImportError(
             "sentence-transformers is required for embedding computation. "
@@ -127,7 +134,7 @@ def _ngram_hash_embedding(
     rng = np.random.default_rng(seed)
     proj = rng.standard_normal((n_features, proj_dim)) / np.sqrt(proj_dim)
     dense = sparse @ proj
-    return normalize(dense).astype(np.float64)
+    return np.asarray(normalize(dense), dtype=np.float64)
 
 
 def _canonical(obj: object) -> str:
@@ -203,7 +210,7 @@ class HfDatasetSpec:
     timestamp_field: str | None = None
     """Column holding a unix timestamp. ``None`` derives one deterministically."""
 
-    embed_model: str = "hashing"
+    embed_model: str | None = "hashing"
     """``"hashing"``, ``"deterministic"``, ``None``, or a sentence-transformers
     model name."""
 
@@ -234,7 +241,7 @@ class HfDatasetSpec:
     Embeddings are normally written to vectors.npy instead."""
 
 
-def _resolve_text_field(dataset: object, spec: HfDatasetSpec) -> str | None:
+def _resolve_text_field(dataset: Any, spec: HfDatasetSpec) -> str | None:
     """Resolve the text column name.
 
     If ``spec.text_field`` is set, use it. Otherwise, try common text column
@@ -245,7 +252,7 @@ def _resolve_text_field(dataset: object, spec: HfDatasetSpec) -> str | None:
         return spec.text_field
     # Try to inspect the dataset's features to find a text column.
     try:
-        features = dataset.features  # type: ignore[attr-defined]
+        features = dataset.features
         for candidate in ("text", "content", "document"):
             if candidate in features:
                 return candidate
@@ -271,7 +278,7 @@ def load_split(spec: HfDatasetSpec) -> object:
 
 
 def iter_records(
-    dataset: object, spec: HfDatasetSpec
+    dataset: Any, spec: HfDatasetSpec
 ) -> Iterator[dict[str, Any]]:
     """Yield standard-manifest records from a dataset split.
 
@@ -279,7 +286,7 @@ def iter_records(
 
         {
             "row_id": str,
-            "content_hash": str,        # blake3 hex of canonical content fields
+            "content_hash": str,        # sha256 hex of canonical content fields
             "label": Any,
             "timestamp": int,
         }
@@ -303,7 +310,7 @@ def iter_records(
         if label is None and spec.label_field:
             # Unlabeled dataset (e.g. fineweb): derive a deterministic
             # pseudo-label so KNN-Shapley can still be exercised.
-            label_hash = _blake3_hex(
+            label_hash = record_hash_hex(
                 _canonical({"text": text, "index": index}).encode("utf-8")
             )
             label = _pseudo_label(label_hash)
@@ -326,7 +333,7 @@ def iter_records(
             "label": label,
             "timestamp": timestamp,
         }
-        content_hash = _blake3_hex(_canonical(content_fields).encode("utf-8"))
+        content_hash = record_hash_hex(_canonical(content_fields).encode("utf-8"))
 
         record: dict[str, Any] = {
             "row_id": row_id,
@@ -356,7 +363,7 @@ def write_jsonl(
 
 
 def export_embeddings(
-    dataset: object,
+    dataset: Any,
     spec: HfDatasetSpec,
     vectors_path: str | Path,
     labels_path: str | Path | None = None,
@@ -398,7 +405,7 @@ def export_embeddings(
             labels.append(str(example[spec.label_field]))
         else:
             # Unlabeled dataset: derive a deterministic pseudo-label.
-            label_hash = _blake3_hex(
+            label_hash = record_hash_hex(
                 _canonical({"text": texts[-1], "index": position}).encode("utf-8")
             )
             labels.append(_pseudo_label(label_hash))
@@ -445,7 +452,7 @@ def validate_dataset_schema(
     label_flips = 0
     nan_rows = 0
 
-    for idx, record in enumerate(records):
+    for record in records:
         text = record.get("text")
         label = record.get("label")
 
@@ -591,7 +598,7 @@ def append_clones(
         clone["row_id"] = f"clone-{position:06d}"
         default_ts = seed * 10_000_000 + position
         clone["timestamp"] = int(record.get("timestamp", default_ts)) + timestamp_offset
-        clone["content_hash"] = _blake3_hex(
+        clone["content_hash"] = record_hash_hex(
             _canonical(
                 {
                     "text": record.get("text"),

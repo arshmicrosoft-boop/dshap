@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-import dshap_python as dshap  # noqa: E402
+import dshap_python as dshap
 
 ROW_TEMPLATE = (
     b'{"id": %d, "text": "Verifiable high-throughput data provenance for AI '

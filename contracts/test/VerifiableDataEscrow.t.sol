@@ -6,6 +6,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {DatasetRegistry} from "../src/DatasetRegistry.sol";
 import {VerifiableDataEscrow} from "../src/VerifiableDataEscrow.sol";
 import {MockERC20} from "./mocks/MockERC20.sol";
+import {FeeOnTransferERC20} from "./mocks/FeeOnTransferERC20.sol";
 import {ReentrantERC20} from "./mocks/ReentrantERC20.sol";
 import {OzMerkle} from "./utils/OzMerkle.sol";
 
@@ -503,5 +504,53 @@ contract VerifiableDataEscrowReentrancyTest is Test {
         assertEq(token.balanceOf(attacker), BUDGET);
         assertEq(token.balanceOf(address(escrow)), 0);
         assertEq(escrow.totalClaimedAmount(), BUDGET);
+    }
+
+    // ------------------------------------------------------------ deposits
+
+    /// A fee-on-transfer token must be rejected at deposit time, not discovered
+    /// later when a claimant's transfer reverts for lack of funds. `isDeposited`
+    /// latches forever and there is no top-up path, so a partial deposit would
+    /// permanently under-fund the escrow.
+    function test_deposit_rejects_a_fee_on_transfer_token() public {
+        FeeOnTransferERC20 feeToken = new FeeOnTransferERC20("Fee", "FEE", 100); // 1%
+        feeToken.mint(depositor, BUDGET);
+
+        VerifiableDataEscrow feeEscrow = new VerifiableDataEscrow(
+            address(registry),
+            datasetId,
+            datasetRoot,
+            OzMerkle.root(leaves),
+            address(feeToken),
+            BUDGET,
+            expiry,
+            GRACE,
+            depositor,
+            address(0)
+        );
+
+        uint256 fee = (BUDGET * 100) / 10_000;
+
+        vm.startPrank(depositor);
+        feeToken.approve(address(feeEscrow), BUDGET);
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                VerifiableDataEscrow.UnexpectedDepositAmount.selector,
+                BUDGET,
+                BUDGET - fee
+            )
+        );
+        feeEscrow.deposit();
+        vm.stopPrank();
+
+        // Nothing latched, nothing held.
+        assertFalse(feeEscrow.isDeposited());
+        assertEq(feeToken.balanceOf(address(feeEscrow)), 0);
+    }
+
+    /// The exact-amount check must not reject an ordinary token.
+    function test_deposit_accepts_the_exact_amount() public {
+        assertTrue(escrow.isDeposited());
+        assertEq(token.balanceOf(address(escrow)), BUDGET);
     }
 }

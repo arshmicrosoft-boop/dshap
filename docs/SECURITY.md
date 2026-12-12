@@ -104,7 +104,7 @@ over the filtered `values.json` rather than treating the report as a signature.
 
 ## 10. ZK claim circuit (Noir)
 
-`zk/src/main.nr` implements the anonymous-claim circuit. What it proves, exactly:
+`zk/shapley_derivation/src/main.nr` implements the anonymous-claim circuit. What it proves, exactly:
 
 - **Leaf commitment**: `Poseidon(secret, dataset_id, shapley_bps, recipient)` is
   inside the Merkle root. Because `recipient` is *inside* the leaf, a proof

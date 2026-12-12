@@ -26,13 +26,25 @@ Two implementation facts worth knowing:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable, Literal, Union
+from typing import Any, Literal, cast
 
 import numpy as np
 import numpy.typing as npt
 
 Precision = Literal["float32", "float64"]
+
+# Which implementation evaluates the kernel.
+#
+# ``numpy`` is the default, pure-NumPy path: no build step, no optional
+# dependency. ``rust`` dispatches to the compiled ``dshap-python`` extension
+# (the ``dshap-core`` kernel) through the same public API, so the fast path is
+# reachable without importing the extension by hand. There is no automatic
+# fallback: an unavailable backend is an error, because silently changing
+# engines changes the numbers a payout is computed from.
+Backend = Literal["numpy", "rust"]
+BACKENDS: tuple[Backend, ...] = ("numpy", "rust")
 
 DEFAULT_MEMORY_BUDGET = 1_500_000_000
 
@@ -50,10 +62,12 @@ class KNNShapleyError(ValueError):
 # RLHF rewards, TRAK scores) and their parsers. ``discrete`` reproduces the
 # classic Jia et al. indicator; every other kernel treats the targets as
 # floats and computes a bounded per-neighbour utility u(y_train, y_query).
-Utility = Union[str, Callable[["np.ndarray", float], "np.ndarray"]]
+Utility = str | Callable[[npt.NDArray[Any], float], npt.NDArray[np.float64]]
 
 
-def _utility_vector(kernel: Utility, y_train: "np.ndarray", y_query: float) -> "np.ndarray":
+def _utility_vector(
+    kernel: Utility, y_train: npt.NDArray[Any], y_query: float
+) -> npt.NDArray[np.float64]:
     """Utility of every row of ``y_train`` against scalar query target."""
     if callable(kernel):
         values = np.asarray(kernel(y_train, y_query), dtype=np.float64)
@@ -64,7 +78,7 @@ def _utility_vector(kernel: Utility, y_train: "np.ndarray", y_query: float) -> "
         return values
     spec = str(kernel).strip().lower()
     if spec in ("discrete", "indicator", "match"):
-        return (y_train == y_query).astype(np.float64)
+        return np.asarray(y_train == y_query, dtype=np.float64)
     if spec.startswith("l1:"):
         scale = float(spec.split(":", 1)[1])
         if not np.isfinite(scale) or scale <= 0.0:
@@ -86,7 +100,7 @@ def _utility_name(utility: Utility) -> str:
     return str(utility)
 
 
-def _targets(values: npt.ArrayLike, name: str, utility: Utility) -> npt.NDArray[np.float64]:
+def _targets(values: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
     """Coerce targets to float64 for non-discrete kernels."""
     value = np.asarray(values, dtype=np.float64)
     if value.ndim != 1:
@@ -213,6 +227,9 @@ class KNNShapleyResult:
     utility: str = "discrete"
     """Which utility kernel produced the values (e.g. ``discrete``, ``l1:0.5``)."""
 
+    backend: str = "numpy"
+    """Which engine produced the values: ``numpy`` or ``rust``."""
+
 
 def _as_2d(array: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
     value = np.asarray(array)
@@ -235,8 +252,10 @@ def _labels(array: npt.ArrayLike, name: str) -> npt.NDArray[np.int64]:
 def _apply_score_clamp(
     phi: npt.NDArray[np.float64], score_clamp: float | None
 ) -> npt.NDArray[np.float64]:
-    """Reject results where any single row's Shapley value exceeds
-    ``score_clamp * median(phi)``.
+    """Reject results where a single row dominates the payout.
+
+    A row whose value exceeds ``score_clamp * median(phi)`` is treated as
+    poisoned data rather than genuine utility.
 
     A row contributing more than ``score_clamp`` times the median Shapley
     value is almost always poisoned data or label leakage, not genuine
@@ -306,8 +325,8 @@ def _resolve_batch_size(
 
 
 def _additive_shapley(
-    labels: npt.NDArray[np.int64],
-    query_labels: npt.NDArray[np.int64],
+    labels: npt.NDArray[Any],
+    query_labels: npt.NDArray[Any],
     k: int,
 ) -> npt.NDArray[np.float64]:
     """Closed form for ``N < K``: every row is always a neighbour."""
@@ -317,6 +336,98 @@ def _additive_shapley(
     for label, count in zip(unique, counts, strict=True):
         phi += (labels == label) * (float(count) / (n_queries * k))
     return phi
+
+
+def rust_backend_available() -> bool:
+    """Whether the compiled ``dshap-python`` extension can be imported.
+
+    Exposed so callers (and the test suite) can decide between
+    ``backend="numpy"`` and ``backend="rust"`` without catching import errors.
+    """
+    try:
+        import dshap_python  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def _rust_backend_module() -> Any:  # noqa: ANN401 - compiled extension, no stubs
+    """Import the extension or explain precisely how to get it."""
+    try:
+        import dshap_python
+    except ImportError as exc:  # pragma: no cover - exercised via monkeypatch
+        raise KNNShapleyError(
+            "backend='rust' requires the compiled dshap-python extension, which is not "
+            "importable. Build it with `maturin develop --release "
+            "--manifest-path crates/dshap-python/Cargo.toml`, install the `dshap-python` "
+            "wheel, or pass backend='numpy'."
+        ) from exc
+    return dshap_python
+
+
+def _knn_shapley_via_rust(
+    *,
+    x: npt.NDArray[Any],
+    y: npt.NDArray[Any],
+    q_all: npt.NDArray[Any],
+    y_query: npt.NDArray[Any],
+    n: int,
+    dim: int,
+    m: int,
+    k: int,
+    batch: int,
+    seed: int,
+    sybil_epsilon: float | None,
+    score_clamp: float | None,
+) -> KNNShapleyResult:
+    """Evaluate the discrete kernel through ``dshap-core``.
+
+    The extension borrows ``float64``/``int64`` C-contiguous buffers without
+    copying, so the inputs are converted here. Query subsampling has already
+    been applied by the caller (``max_queries=None`` below), which keeps
+    ``max_queries=`` results identical across backends instead of depending on
+    two different RNGs.
+    """
+    module = _rust_backend_module()
+    train64 = np.ascontiguousarray(x, dtype=np.float64)
+    queries64 = np.ascontiguousarray(q_all, dtype=np.float64)
+    train_labels = np.ascontiguousarray(y, dtype=np.int64)
+    query_labels = np.ascontiguousarray(y_query, dtype=np.int64)
+    try:
+        result = module.knn_shapley(
+            train64,
+            train_labels,
+            n,
+            dim,
+            queries64,
+            query_labels,
+            m,
+            dim,
+            k,
+            batch,
+            None,
+            seed,
+            sybil_epsilon,
+            None,
+            score_clamp,
+        )
+    except ValueError as exc:
+        # The extension raises PyValueError (via DshapCoreError) for input
+        # problems; keep one exception type for this module's callers.
+        raise KNNShapleyError(f"the rust backend rejected the input: {exc}") from exc
+
+    return KNNShapleyResult(
+        phi=np.asarray(result.phi, dtype=np.float64),
+        n=int(result.n),
+        n_queries=int(result.n_queries),
+        k=int(result.k),
+        query_batch_size=int(result.query_batch_size),
+        estimated_peak_bytes=int(result.estimated_peak_bytes),
+        branch=cast(Literal["recurrence", "additive"], result.branch),
+        nu_full=float(result.nu_full),
+        utility=str(result.kernel),
+        backend="rust",
+    )
 
 
 def knn_shapley(
@@ -334,6 +445,7 @@ def knn_shapley(
     utility: Utility = "discrete",
     sybil_epsilon: float | None = None,
     score_clamp: float | None = None,
+    backend: Backend = "numpy",
 ) -> KNNShapleyResult:
     """Compute exact KNN-Shapley values for every training row.
 
@@ -371,26 +483,46 @@ def knn_shapley(
             contributing >3x the median is almost always poisoned data or
             label leakage, not genuine utility — reject early rather than
             publishing a fake LARP result. Set to ``None`` to disable.
+        backend: ``"numpy"`` (default) or ``"rust"``. The Rust backend runs
+            the same kernel from ``dshap-core`` via the ``dshap-python``
+            extension and implements the discrete utility kernel only. It
+            always computes similarities in float64, so ``precision`` does
+            not apply. Selecting an unavailable backend raises instead of
+            silently degrading.
 
     Returns:
         The averaged Shapley value per training row, plus run diagnostics.
 
     Raises:
         KNNShapleyError: On shape mismatches, mismatched counts, ``k < 1``,
-            or when ``score_clamp`` is exceeded.
+            an unknown or unavailable ``backend``, a non-discrete utility with
+            ``backend="rust"``, or when ``score_clamp`` is exceeded.
     """
+    if backend not in BACKENDS:
+        raise KNNShapleyError(f"unknown backend {backend!r}; choose from {BACKENDS}")
+
     features = _as_2d(train, "train")
     query_features = _as_2d(queries, "queries")
-    discrete = isinstance(utility, str) and utility.strip().lower() in ("discrete", "indicator", "match")
+    discrete = isinstance(utility, str) and utility.strip().lower() in (
+        "discrete",
+        "indicator",
+        "match",
+    )
+    if backend == "rust" and not discrete:
+        raise KNNShapleyError(
+            "the rust backend implements the discrete (label-match) utility kernel only; "
+            f"utility={_utility_name(utility)!r} needs backend='numpy'"
+        )
+    y: npt.NDArray[Any]
+    y_query: npt.NDArray[Any]
     if discrete:
         y = _labels(train_labels, "train_labels")
         y_query = _labels(query_labels, "query_labels")
     else:
-        y = _targets(train_labels, "train_labels", utility)
-        y_query = _targets(query_labels, "query_labels", utility)
-    if sybil_epsilon is not None:
-        if not np.isfinite(sybil_epsilon) or sybil_epsilon < 0.0:
-            raise KNNShapleyError(f"sybil_epsilon must be finite and >= 0, got {sybil_epsilon}")
+        y = _targets(train_labels, "train_labels")
+        y_query = _targets(query_labels, "query_labels")
+    if sybil_epsilon is not None and (not np.isfinite(sybil_epsilon) or sybil_epsilon < 0.0):
+        raise KNNShapleyError(f"sybil_epsilon must be finite and >= 0, got {sybil_epsilon}")
 
     n, dim = features.shape
     m, query_dim = query_features.shape
@@ -447,6 +579,21 @@ def knn_shapley(
         memory_budget=memory_budget_bytes,
         itemsize=dtype.itemsize,
     )
+    if backend == "rust":
+        return _knn_shapley_via_rust(
+            x=x,
+            y=y,
+            q_all=q_all,
+            y_query=y_query,
+            n=n,
+            dim=dim,
+            m=m,
+            k=k,
+            batch=batch,
+            seed=seed,
+            sybil_epsilon=sybil_epsilon,
+            score_clamp=score_clamp,
+        )
     ratios = knn_ratio_vector(n, k)
     x_norm = np.einsum("ij,ij->i", x, x)
 

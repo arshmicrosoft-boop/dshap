@@ -21,8 +21,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "examples"))
 
 import dshap_python as dshap
 import numpy as np
-import pytest
-
 from bittensor_validator_hook import DshapBittensorScorer, MinerSubmission
 
 
@@ -49,8 +47,8 @@ def _make_submission(
     _write_jsonl(
         path,
         [
-            json.dumps({"emb": e.tolist(), "lbl": int(l)})
-            for e, l in zip(embeddings, labels)
+            json.dumps({"emb": e.tolist(), "lbl": int(label)})
+            for e, label in zip(embeddings, labels, strict=True)
         ],
     )
     root = _compute_shard_root(path)
@@ -85,8 +83,8 @@ def test_clones_receive_zero_bps(tmp_path):
     _write_jsonl(
         tmp_path / "honest.jsonl",
         [
-            json.dumps({"emb": e.tolist(), "lbl": int(l)})
-            for e, l in zip(honest_emb, honest_lbl)
+            json.dumps({"emb": e.tolist(), "lbl": int(label)})
+            for e, label in zip(honest_emb, honest_lbl, strict=True)
         ],
     )
     honest_root = _compute_shard_root(tmp_path / "honest.jsonl")
@@ -175,7 +173,6 @@ def test_provenance_mismatch_slashed(tmp_path):
 def test_label_consistency_zeroes_mislabeled(tmp_path):
     rng = np.random.default_rng(3)
     dim = 4
-    n_val = 30
 
     # Well-separated clusters: label 0 near origin, label 1 far away
     x_val = np.vstack([
@@ -194,13 +191,19 @@ def test_label_consistency_zeroes_mislabeled(tmp_path):
 
     _write_jsonl(
         tmp_path / "good.jsonl",
-        [json.dumps({"emb": e.tolist(), "lbl": int(l)}) for e, l in zip(good_emb, good_lbl)],
+        [
+            json.dumps({"emb": e.tolist(), "lbl": int(label)})
+            for e, label in zip(good_emb, good_lbl, strict=True)
+        ],
     )
     good_root = _compute_shard_root(tmp_path / "good.jsonl")
 
     _write_jsonl(
         tmp_path / "bad.jsonl",
-        [json.dumps({"emb": e.tolist(), "lbl": int(l)}) for e, l in zip(bad_emb, bad_lbl)],
+        [
+            json.dumps({"emb": e.tolist(), "lbl": int(label)})
+            for e, label in zip(bad_emb, bad_lbl, strict=True)
+        ],
     )
     bad_root = _compute_shard_root(tmp_path / "bad.jsonl")
 
@@ -242,7 +245,10 @@ def test_output_contracts(tmp_path):
         path = tmp_path / f"m{uid}.jsonl"
         _write_jsonl(
             path,
-            [json.dumps({"emb": e.tolist(), "lbl": int(l)}) for e, l in zip(emb, lbl)],
+            [
+                json.dumps({"emb": e.tolist(), "lbl": int(label)})
+                for e, label in zip(emb, lbl, strict=True)
+            ],
         )
         root = _compute_shard_root(path)
         submissions.append(

@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from dshap.knn import knn_shapley
+from dshap.knn import KNNShapleyError, knn_shapley
 
 
 def test_discrete_matches_default():
@@ -72,8 +72,15 @@ def test_callable_utility_matches_discrete():
 
 
 def test_unknown_kernel_raises():
-    with pytest.raises(Exception):
-        knn_shapley(np.zeros((2, 1)), np.array([0, 1]), np.zeros((1, 1)), np.array([0]), k=1, utility="bogus")
+    with pytest.raises(KNNShapleyError, match="unknown utility kernel"):
+        knn_shapley(
+            np.zeros((2, 1)),
+            np.array([0, 1]),
+            np.zeros((1, 1)),
+            np.array([0]),
+            k=1,
+            utility="bogus",
+        )
 
 
 def test_sybil_cluster_discount():
@@ -96,7 +103,7 @@ def test_sybil_cluster_discount():
 
 
 def test_sybil_epsilon_validation():
-    with pytest.raises(Exception):
+    with pytest.raises(KNNShapleyError, match="sybil_epsilon"):
         knn_shapley(
             np.zeros((4, 1)),
             np.array([1, 1, 1, 1]),

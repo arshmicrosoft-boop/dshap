@@ -40,14 +40,14 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "src"))
 
-import numpy as np  # noqa: E402
+import numpy as np
 
-from dshap.ingest.embeddings import (  # noqa: E402
+from dshap.ingest.embeddings import (
     read_embeddings,
     train_validation_split_embeddings,
 )
-from dshap.ingest.hf import HfDatasetSpec, export  # noqa: E402
-from dshap.knn.exact import knn_shapley  # noqa: E402
+from dshap.ingest.hf import HfDatasetSpec, export
+from dshap.knn.exact import knn_shapley
 
 try:
     import dshap_python as dshap

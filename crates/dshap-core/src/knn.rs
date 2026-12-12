@@ -10,6 +10,7 @@
 
 use crate::error::{DshapCoreError, Result};
 use matrixmultiply::dgemm;
+use std::collections::BTreeMap;
 use rayon::prelude::*;
 
 /// Score Clamp Guardrail: reject results where any single row's Shapley value
@@ -22,6 +23,13 @@ fn apply_score_clamp(
     phi: &mut Vec<f64>,
     score_clamp: Option<f64>,
 ) -> Result<()> {
+    // Checked even when the clamp is disabled: a NaN or infinite Shapley value
+    // is a broken result, not a policy question.
+    if let Some(bad) = phi.iter().find(|value| !value.is_finite()) {
+        return Err(DshapCoreError::Knn(format!(
+            "non-finite Shapley value {bad} produced; refusing to return a result"
+        )));
+    }
     let Some(clamp) = score_clamp else {
         return Ok(());
     };
@@ -34,7 +42,8 @@ fn apply_score_clamp(
         return Ok(());
     }
     let mut sorted = phi.clone();
-    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // total_cmp is a total order on f64 (NaN included), so this cannot panic.
+    sorted.sort_by(f64::total_cmp);
     let median_phi = sorted[sorted.len() / 2];
     let max_phi = sorted[sorted.len() - 1];
     if median_phi > 0.0 && max_phi > clamp * median_phi {
@@ -219,7 +228,16 @@ pub fn knn_ratio_vector(n: usize, k: usize) -> Result<Vec<f64>> {
 
 /// Pack a non-negative squared distance and row index into a single u64 key.
 /// Upper 32 bits: IEEE-754 f32 bits (order-preserving for d >= 0).
-/// Lower 32 bits: row index (automatic 1-cycle tie-break).
+/// Lower 32 bits: row index (automatic tie-break, and the reason `n` must fit
+/// in 32 bits -- see the guard in [`knn_shapley_with_utility`]).
+///
+/// The upper field is **f32**, not f64: distances are quantised before sorting.
+/// Two neighbours whose squared distances differ by less than one f32 ulp at
+/// their magnitude therefore compare equal and are ordered by row index instead
+/// of by the exact float64 distance. That is a deliberate speed trade (a u64
+/// sort is branchless and needs 8 bytes per cell), and it is why the equivalence
+/// with `dshap.knn.exact` is stated as "same order for distinct distances, index
+/// tie-break for quantised ties" rather than bit-exact in every case.
 #[inline(always)]
 pub fn pack_dist_index_key(dist_sq: f64, idx: usize) -> u64 {
     let d_f32 = (dist_sq.max(0.0) as f32).to_bits() as u64;
@@ -261,37 +279,44 @@ pub fn filter_first_seen_unique_fast(
         .collect();
 
     let mut unique_indices: Vec<usize> = Vec::with_capacity(n_train);
-    // Accepted unique points sorted by (norm, orig_idx) for binary windowing.
-    let mut sorted_by_norm: Vec<(f64, usize)> = Vec::with_capacity(n_train);
+    // Accepted unique points, keyed by the bit pattern of their norm. For a
+    // non-negative finite f64 the bit pattern is order-isomorphic to the value,
+    // so [low, high] maps to a BTreeMap key range: O(log N + window) per row.
+    //
+    // This used to be a Vec kept sorted by binary search + insert, which is O(N)
+    // per accepted row (a memmove of the tail) and therefore O(N^2) overall --
+    // not the O(N log N) the signature and docs promised. Insertion order within
+    // a bucket is ascending row index, so the outcome is unchanged.
+    let mut accepted: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
 
     'outer: for j in 0..n_train {
         let norm_j = norms[j];
         let cand = &x_train[j * dim..(j + 1) * dim];
 
-        // Binary search the 1D norm window [norm_j - eps, norm_j + eps].
-        let low = norm_j - sybil_epsilon;
-        let high = norm_j + sybil_epsilon;
-        let start = sorted_by_norm.partition_point(|&(n_i, _)| n_i < low);
+        // Reverse triangle inequality: a point within `eps` of row j has a norm
+        // in [norm_j - eps, norm_j + eps]. Norms are non-negative, so clamping
+        // the lower bound at 0 keeps the key range monotonic (a negative f64 has
+        // the sign bit set, which would sort above every positive value).
+        let low_key = (norm_j - sybil_epsilon).max(0.0).to_bits();
+        let high_key = (norm_j + sybil_epsilon).to_bits();
 
-        for &(_n_i, i) in &sorted_by_norm[start..] {
-            if _n_i > high {
-                break; // Outside reverse-triangle-inequality window.
-            }
-            let orig = &x_train[i * dim..(i + 1) * dim];
-            let mut dist_sq = 0.0f64;
-            for (&a, &b) in cand.iter().zip(orig.iter()) {
-                let diff = a - b;
-                dist_sq += diff * diff;
-            }
-            if dist_sq <= eps_sq {
-                // Row `j` is within eps of earlier unique row `i`; drop `j`.
-                continue 'outer;
+        for bucket in accepted.range(low_key..=high_key).map(|(_, rows)| rows) {
+            for &i in bucket {
+                let orig = &x_train[i * dim..(i + 1) * dim];
+                let mut dist_sq = 0.0f64;
+                for (&a, &b) in cand.iter().zip(orig.iter()) {
+                    let diff = a - b;
+                    dist_sq += diff * diff;
+                }
+                if dist_sq <= eps_sq {
+                    // Row `j` is within eps of earlier unique row `i`; drop `j`.
+                    continue 'outer;
+                }
             }
         }
 
         unique_indices.push(j);
-        let insert_pos = sorted_by_norm.partition_point(|&(n_i, _)| n_i <= norm_j);
-        sorted_by_norm.insert(insert_pos, (norm_j, j));
+        accepted.entry(norm_j.to_bits()).or_default().push(j);
     }
 
     unique_indices
@@ -556,6 +581,11 @@ pub fn knn_shapley_with_utility(
     }
     if k < 1 {
         return Err(DshapCoreError::Knn(format!("k must be >= 1, got {k}")));
+    }
+    if n > u32::MAX as usize {
+        return Err(DshapCoreError::Knn(format!(
+            "n must fit in 32 bits because row indices are packed into the sort key; got {n}"
+        )));
     }
 
     let (q_features, q_targets, m) = if let Some(max_q) = max_queries {
@@ -1358,5 +1388,57 @@ mod tests {
         assert!((result.phi[0] - 1.0 / 18.0).abs() < 1e-12);
         assert!((result.phi[1] - 1.0 / 18.0).abs() < 1e-12);
         assert!((result.phi[2] - 1.0 / 18.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn filter_first_seen_unique_matches_brute_force() {
+        // The norm-window (BTreeMap) implementation must be exactly equivalent
+        // to the O(N^2) definition it replaces, including first-seen order.
+        let n = 40usize;
+        let dim = 3usize;
+        let mut train = vec![0.0f64; n * dim];
+        for j in 0..n {
+            for d in 0..dim {
+                train[j * dim + d] = ((j * 7 + d * 13) % 11) as f64 * 0.5;
+            }
+        }
+        // Rows 5, 6 and 7 are exact copies of row 2 (the first-seen row).
+        for j in [5usize, 6, 7] {
+            for d in 0..dim {
+                train[j * dim + d] = train[2 * dim + d];
+            }
+        }
+        let eps = 1e-9;
+        let got = filter_first_seen_unique_fast(&train, n, dim, eps);
+
+        let mut expected: Vec<usize> = Vec::new();
+        for j in 0..n {
+            let mut duplicate_of_earlier = false;
+            for &i in expected.iter() {
+                let mut dist_sq = 0.0f64;
+                for d in 0..dim {
+                    let diff = train[j * dim + d] - train[i * dim + d];
+                    dist_sq += diff * diff;
+                }
+                if dist_sq <= eps * eps {
+                    duplicate_of_earlier = true;
+                    break;
+                }
+            }
+            if !duplicate_of_earlier {
+                expected.push(j);
+            }
+        }
+
+        assert_eq!(got, expected);
+        assert!(got.contains(&2));
+        assert!(!got.contains(&5) && !got.contains(&6) && !got.contains(&7));
+    }
+
+    #[test]
+    fn score_clamp_rejects_non_finite_values_instead_of_panicking() {
+        let mut phi = vec![1.0, f64::NAN, 2.0];
+        let err = apply_score_clamp(&mut phi, None).expect_err("NaN must be rejected");
+        assert!(format!("{err}").contains("non-finite"));
     }
 }

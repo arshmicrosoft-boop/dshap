@@ -1,86 +1,120 @@
 # Releasing dshap
 
-This is the checklist for closing the last mile between "works on my machine"
-and a tagged, published release. Steps marked **(interactive)** cannot be done
-from CI and need a human with the right keys.
+The last mile between "works on my machine" and a tagged, published release.
+Steps marked **(interactive)** need a human with keys; everything else is CI.
 
-Prerequisites: a clean `main`, green CI, `uv sync --frozen --extra api`, and
-`forge`, `nargo`, `cargo` on PATH (see `python setup.py --check-only`).
+Prerequisites: clean `main`, green CI, `uv sync --frozen --extra api`, and
+`forge` / `nargo` / `cargo` on PATH — `python tools/bootstrap.py --check-only`
+reports exactly what is missing.
 
-## 1. Deploy `DatasetRegistry` to Arbitrum Sepolia (interactive)
+## 0. What a release actually ships
+
+| Artifact | Built by | Notes |
+| :--- | :--- | :--- |
+| `dshap-engine` sdist | `hatchling`, `pipx run build --sdist` | Pure Python; numpy is the only runtime dep |
+| `dshap-python` wheel | `maturin`, PyO3 `abi3-py311` | One `cp311-abi3` wheel, valid for CPython 3.11+ |
+| Container | `Dockerfile` | Verifies Rust, Solidity and Python in one image |
+
+`publish.yml` runs lint, types and tests on the tag before anything reaches an
+index, because a PyPI upload is immutable — a bad release can only be yanked,
+not replaced.
+
+PyPI currently receives **Linux** wheels only. macOS and Windows users build the
+extension from source (it is optional; the pure-Python package works without it),
+or take the wheels attached to the GitHub release by `ci.yml`.
+
+To cut a release:
+
+```bash
+# 1. bump versions (all three move independently, see below)
+#    pyproject.toml [project].version, crates/*/Cargo.toml
+# 2. update CHANGELOG.md: move [Unreleased] under the new version
+git commit -am "release: v0.2.0"
+git tag v0.2.0
+git push origin main --tags        # tag triggers publish.yml
+```
+
+Then verify from a clean environment — not the checkout:
+
+```bash
+python -m venv /tmp/rel && . /tmp/rel/bin/activate
+pip install dshap-engine==0.2.0 dshap-python==0.2.0
+python -c "import dshap, dshap_python; print(dshap.__version__, dshap_python.__version__)"
+dshap demo
+```
+
+## 1. Publish to PyPI — one-time setup (interactive)
+
+Trusted publishing (OIDC), with no API tokens stored in the repository.
+
+1. On <https://pypi.org>, add *pending publishers* for both projects:
+   - `dshap-engine` — owner/repo `<owner>/dshap`, workflow `publish.yml`,
+     environment `pypi`;
+   - `dshap-python` — same coordinates, same environment.
+2. In GitHub → Settings → Environments, create an environment named `pypi`
+   (recommended: require a reviewer, so a stray tag cannot publish).
+3. Repeat on test PyPI if you want a dry run; `pypa/gh-action-pypi-publish`
+   accepts `repository-url:` for that.
+
+## 2. Smart contracts (interactive)
+
+Deploy `DatasetRegistry` to Arbitrum Sepolia and record the address:
 
 ```bash
 cd contracts
 forge script script/DeployRegistry.s.sol \
   --rpc-url https://sepolia-rollup.arbitrum.io/rpc \
   --broadcast --verify \
-  --private-key $DEPLOYER_KEY
+  --private-key "$DEPLOYER_KEY"
 ```
 
-Then record the address:
+Write `deployments/arbitrum-sepolia.json` (chain id 421614, address, tx hash) and
+update the deployment notes in `ARBITRUM_SEPOLIA_DEPLOYMENT.md`.
 
-- write `deployments/arbitrum-sepolia.json` (chain id 421614, registry
-  address, tx hash),
-- update the `README.md` roadmap checkbox and `docs/ARCHITECTURE.md`.
+**Do not deploy either escrow with real value until the ZK verifier is wired.**
+`ZkVerifiableDataEscrow` trusts its `IUltraVerifier`; a stub verifier reduces it
+to the parent escrow. See `docs/SECURITY.md` §§10–12.
 
-## 2. Wire the Noir verifier into the escrow
+## 3. The Noir circuit
 
-The circuit (`zk/src/main.nr`) compiles and its witness test passes, but the
-on-chain verifier is not wired. Steps:
+The circuit lives at `zk/shapley_derivation/src/main.nr`; its witness generator
+is `crates/dshap-core/src/zk.rs`. It compiles and its witness test passes, but no
+on-chain verifier is committed yet:
 
 ```bash
-cd zk
+cd zk/shapley_derivation
 nargo compile
-bb write_vk -b ./target/dshap_zk_claim.json -o ./target/  # toolchain per your Barretenberg version
-bb contract -k ./target/proving_key -o ./target/contract   # ultrahonk verifier
-cp ./target/contract/UltraVerifier.sol ../contracts/src/UltraVerifier.sol
+bb write_vk -b ./target/shapley_derivation.json -o ./target/
+bb contract -k ./target/vk -o ./target/contract
+cp ./target/contract/UltraVerifier.sol ../../contracts/src/UltraVerifier.sol
 ```
 
-Then add a Foundry test that executes `nargo execute` for the
-`test_claim_flow_happy_path` witness, feeds the proof into
-`ZkVerifiableDataEscrow.claimAnonymous`, and asserts the state transition.
-Until this lands, **do not deploy either escrow with real value** — see
-`docs/SECURITY.md` §§10–12.
+Then add a Foundry test that runs `nargo execute` for the happy-path witness,
+feeds the proof into `ZkVerifiableDataEscrow.claimAnonymous`, and asserts the
+state transition. Until that test exists, treat the ZK gate as unimplemented on
+chain, not merely untested.
 
-## 3. Publish wheels to PyPI
-
-`.github/workflows/publish.yml` builds `dshap-engine` (pure-Python sdist via
-hatchling) and `dshap-python` (abi3 wheel via maturin, CPython ≥ 3.11) and
-publishes both with trusted publishing (OIDC, no stored tokens).
-
-One-time setup (interactive, on PyPI and test PyPI):
-
-1. Sign in at <https://pypi.org> and add *pending publishers* for:
-   - project `dshap-engine` — owner/repo `<owner>/dshap`, workflow `publish.yml`, environment `pypi`;
-   - project `dshap-python` — same coordinates, same environment.
-2. In GitHub → Settings → Environments, create an environment named `pypi`
-   (optional: require reviewers).
-
-Every tag matching `v*` then builds and publishes automatically. To cut a
-release:
-
-```bash
-git tag v0.2.0 && git push origin v0.2.0
-```
-
-Verify afterwards:
-
-```bash
-pip install dshap-engine==0.2.0 dshap-python==0.1.0
-python -c "import dshap, dshap_python; print(dshap.__version__)"
-```
+Flag names move between Barretenberg versions; use `bb --help` for the toolchain
+you installed rather than copying the above verbatim.
 
 ## Versioning
 
-- `dshap-engine` follows semver; the Rust crate `dshap-core` and the PyO3
-  crate `dshap-python` are versioned independently.
-- ABI compatibility: `dshap-python` targets `abi3-py311`; per-feature changes
-  to `knn_shapley_utility_py` must not break existing keyword arguments.
+- `dshap-engine` (Python) follows semver. Pre-1.0, a **minor** bump may break
+  the Python API; every break goes in `CHANGELOG.md`. The manifest schema and the
+  contract ABIs are not allowed to break — changing either strands funds or
+  invalidates already-published artifacts.
+- `dshap-core` (Rust) and `dshap-python` (PyO3) version independently.
+- `dshap-python` builds against `abi3-py311`: keyword arguments and return types
+  of the existing exported functions are part of its public surface. Adding is
+  fine; renaming or removing needs a major bump.
 
 ## Smoke checklist for any release
 
-- [ ] `python setup.py --check-only` passes
-- [ ] `cargo test -p dshap-core --release` green
-- [ ] `python -m pytest` green (189+ tests)
-- [ ] `cd contracts && forge test` green
-- [ ] wheel imports and `stream_merkle_root_py` matches a known root
+- [ ] `python tools/bootstrap.py --check-only` reports no FAIL lines
+- [ ] `ruff check .` and `mypy` clean
+- [ ] `python -m pytest --cov=dshap` green, coverage at or above 75%
+- [ ] `cargo test --all --release` green
+- [ ] `cd contracts && forge test --fuzz-runs 10000` green
+- [ ] `CHANGELOG.md` has a section for the new version and an empty `[Unreleased]`
+- [ ] installed wheel imports, and `dshap demo` reproduces the oracle error bound
+- [ ] `stream_merkle_root_py` on a known file matches the recorded root

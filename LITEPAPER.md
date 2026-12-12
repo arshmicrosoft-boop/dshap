@@ -350,18 +350,20 @@ is planned for a future release.
 
 ## 5. Verification
 
-| Layer | Tests | Coverage |
-| :--- | :--- | :--- |
-| **Layer 1: Rust Core** | 59 / 59 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK derivation witness generator |
-| **Layer 1b: Rust Stylus WASM** | 45 / 45 | BN254 Fr Montgomery arithmetic, Poseidon t=3/RF=8/RP=57 parity vs `light-poseidon`, OZ/RFC6962 Merkle, spot-check error codes, ABI word narrowing |
-| **Layer 2: Python & PyO3** | 210 / 210 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, BFT $\alpha$-trimmed mean, Sybil dedup |
-| **Layer 3: Solidity & Fuzz** | 86 / 86 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, Stylus interop fallback, Poseidon gas baseline |
+Counts are of test functions declared in source, which anyone can recount
+with `grep`. They are executed by the CI jobs named in the last column.
+
+| Layer | Tests | What they pin down | CI job |
+| :--- | :--- | :--- | :--- |
+| **Layer 1: Rust core** | 68 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK witness generator | `rust-core-and-invariants` |
+| **Layer 1b: Stylus WASM** | 45 | BN254 Fr Montgomery arithmetic, Poseidon t=3/RF=8/RP=57 parity vs `light-poseidon`, OZ/RFC6962 Merkle, spot-check error codes, ABI word narrowing | `stylus-wasm` |
+| **Layer 2: Python & PyO3** | 253 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, $\alpha$-trimmed validator aggregation, Sybil dedup, manifest/Merkle parity, job locking | `python-quality`, `python-engine` |
+| **Layer 3: Solidity & fuzz** | 97 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, fee-on-transfer deposits, bonded-challenge lifecycle, Stylus interop fallback, Poseidon gas baseline | `solidity-foundry-invariants` |
 
 ```bash
-cargo test --all --release          # Rust core: 59 tests
-cargo test -p dshap-stylus          # Rust Stylus WASM: 45 tests
-pytest                              # Python engine: 210 tests
-cd contracts && forge test -vvv --fuzz-runs 10000  # Solidity: 86 tests
+cargo test --all --release          # Rust core + stylus, 113 test functions
+pytest                              # Python engine: 248 passed, 5 skipped without the extension
+cd contracts && forge soldeer install && forge test -vvv --fuzz-runs 10000
 ```
 
 ## References

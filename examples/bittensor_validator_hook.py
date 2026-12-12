@@ -1,5 +1,4 @@
-"""
-Bittensor (TAO) Subnet Validator Integration for dshap.
+"""Bittensor (TAO) Subnet Validator Integration for dshap.
 
 Bittensor subnets that reward data collection or fine-tuning datasets face a
 massive problem: miners submit duplicated, synthetic, or poisoned rows, and
@@ -48,9 +47,9 @@ Usage (inside a Bittensor validator's forward() or set_weights() loop):
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 
 import dshap_python as dshap
 import numpy as np
@@ -107,8 +106,7 @@ class ValidatorScoringResult:
 
 
 class DshapBittensorScorer:
-    """
-    Scores miner dataset submissions via a 4-stage pipeline:
+    """Scores miner dataset submissions via a 4-stage pipeline:
 
     1. Cryptographic provenance (Merkle root match per shard)
     2. First-seen winner-take-all Sybil deduplication
@@ -138,8 +136,7 @@ class DshapBittensorScorer:
         val_embeddings: npt.NDArray[np.float64],
         val_labels: npt.NDArray[np.int64],
     ) -> ValidatorScoringResult:
-        """
-        Score every miner submission and return Bittensor-ready weights.
+        """Score every miner submission and return Bittensor-ready weights.
 
         Args:
             submissions: One ``MinerSubmission`` per miner.
@@ -207,7 +204,7 @@ class DshapBittensorScorer:
             return ValidatorScoringResult(
                 uids=all_uids,
                 weights=[0.0] * len(all_uids),
-                basis_points={u: 0 for u in all_uids},
+                basis_points=dict.fromkeys(all_uids, 0),
                 slashed_uids=slashed_uids,
                 duplicate_rows_zeroed=0,
                 mislabeled_rows_zeroed=0,
@@ -255,7 +252,7 @@ class DshapBittensorScorer:
 
         # Stage 4 — clip negatives (toxic rows) and sum positive utility per UID.
         clipped = np.maximum(row_scores, 0.0)
-        miner_raw: dict[int, float] = {u: 0.0 for u in all_uids}
+        miner_raw: dict[int, float] = dict.fromkeys(all_uids, 0.0)
         for owner_uid, score in zip(row_owner_uids, clipped):
             miner_raw[owner_uid] += float(score)
 
@@ -275,7 +272,7 @@ class DshapBittensorScorer:
             weights = [miner_raw[u] / total_utility for u in all_uids]
         else:
             weights = [0.0] * len(all_uids)
-            bps_map = {u: 0 for u in all_uids}
+            bps_map = dict.fromkeys(all_uids, 0)
 
         return ValidatorScoringResult(
             uids=all_uids,
@@ -303,8 +300,7 @@ def _compute_shard_root(path: Path) -> str:
 
 
 def example_usage() -> None:
-    """
-    End-to-end example: 1 honest miner + 5 clone miners submitting exact or
+    """End-to-end example: 1 honest miner + 5 clone miners submitting exact or
     epsilon-perturbed copies. The honest miner keeps 100% of the cluster
     value; clones receive 0 bps.
     """
