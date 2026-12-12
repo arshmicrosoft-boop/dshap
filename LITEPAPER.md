@@ -357,12 +357,12 @@ with `grep`. They are executed by the CI jobs named in the last column.
 | :--- | :--- | :--- | :--- |
 | **Layer 1: Rust core** | 68 | Efficiency ($\sum \phi = \nu_{\text{full}}$ to $10^{-16}$), thread-invariance ($10^{-19}$), RFC 6962 vectors, OZ Keccak byte-parity, ZK witness generator | `rust-core-and-invariants` |
 | **Layer 1b: Stylus WASM** | 45 | BN254 Fr Montgomery arithmetic, Poseidon t=3/RF=8/RP=57 parity vs `light-poseidon`, OZ/RFC6962 Merkle, spot-check error codes, ABI word narrowing | `stylus-wasm` |
-| **Layer 2: Python & PyO3** | 253 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, $\alpha$-trimmed validator aggregation, Sybil dedup, manifest/Merkle parity, job locking | `python-quality`, `python-engine` |
+| **Layer 2: Python & PyO3** | 259 | Zero-copy C-contiguous gates, 4-stage Bittensor hook, $\alpha$-trimmed validator aggregation, Sybil dedup, manifest/Merkle parity, job locking | `python-quality`, `python-engine` |
 | **Layer 3: Solidity & fuzz** | 97 | Stateful invariant fuzzing ($10{,}000$ runs), reentrancy, double-claim, fee-on-transfer deposits, bonded-challenge lifecycle, Stylus interop fallback, Poseidon gas baseline | `solidity-foundry-invariants` |
 
 ```bash
-cargo test --all --release          # Rust core + stylus, 113 test functions
-pytest                              # Python engine: 248 passed, 5 skipped without the extension
+cargo test --all --release          # Rust core + stylus, 117 test functions
+pytest                              # Python engine: 264 with the built extension (252 pass + 7 skip without it)
 cd contracts && forge soldeer install && forge test -vvv --fuzz-runs 10000
 ```
 

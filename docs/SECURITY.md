@@ -226,30 +226,34 @@ score well on holdout queries). Treat the holdout as a dispute window input:
 Exact KNN-Shapley is sybil-fragile: `c` clones of one high-value row would
 occupy `c` neighbour slots and dilute honest contributors. The engine supports
 an opt-in discount (`sybil_epsilon` in `knn_shapley` / `knn_shapley_utility`,
-`sybil_epsilon` keyword in `dshap.knn.knn_shapley`): within a query's sorted
-neighbour list, consecutive neighbours within `epsilon` (euclidean) of the
-cluster's nearest member form a Sybil cluster, the recurrence runs over clusters
-using each cluster's mean utility, and the cluster's Shapley value is paid to the
-first-seen member while every clone receives zero. Duplicating a row therefore
-yields no extra payout at all, rather than splitting one slice.
+`sybil_epsilon` keyword in `dshap.knn.knn_shapley`) implemented as **first-seen
+winner-take-all**:
 
-**Backend caveat.** The NumPy path implements the per-query cluster coalescing
-above (`_sybil_col_coalesce`). The Rust kernel instead deduplicates rows once,
-before the recurrence (`filter_first_seen_unique_fast`). Both defeat cloning, but
-they are not the same estimator: on a fixture with exact duplicates the per-row
-values differ by up to ~55% (`tests/test_knn_backend.py`). Settlement must
-therefore run end to end on a single backend; switching backends mid-protocol
-would change payouts. Unifying the two is tracked as a separate decision because
-it changes the numbers either way.
+1. Rows are visited in index order, i.e. earliest commitment first. A row is a
+   clone when an already accepted row lies within `epsilon` (euclidean); clones
+   are removed from the game before any query is evaluated, so they never occupy
+   a K-slot and can never crowd honest rows out of the top-K.
+2. The recurrence then runs over the unique rows only. The first-seen row keeps
+   the whole contribution; every clone receives exactly zero.
+3. `nu_full` is reported as `nu(D_unique)` — the value of the game the Shapley
+   values were actually computed on — so Efficiency holds exactly:
+   `sum(phi) == nu_full`.
 
-**Known gap on the Rust path.** Deduplicating rows without redistributing their
-mass breaks efficiency: the fixture above reports `nu_full = 0.92` while the rows
-sum to `0.8212`, so ~11% of the value is never allocated. NumPy does not have
-this gap (it runs the recurrence over the coalesced game and reports that game's
-value). `tests/test_knn_backend.py::test_rust_sybil_path_conserves_efficiency`
-pins it as a strict `xfail`. Until the Rust sybil path redistributes a dropped
-row's value to its first-seen representative, do not settle payouts that were
-scored with `sybil_epsilon` on the Rust backend.
+Duplicating a row therefore yields no extra payout at all, rather than splitting
+one slice. `epsilon = 0` is a usable setting: it removes exact duplicates
+(distance zero) and leaves everything else alone.
+
+Both backends implement this identically (`_first_seen_unique_mask` in
+`src/dshap/knn/exact.py`, `filter_first_seen_unique_fast` in
+`crates/dshap-core/src/knn.rs`), and `tests/test_knn_backend.py` asserts row-for-
+row parity plus the efficiency identity. Parity is asserted at `rtol=1e-7`, the
+floor implied by the Rust kernel packing distances as `f32` into its sort key,
+while efficiency and the zero clone payout are asserted at `1e-12` on each
+backend independently. The two backends did *not* match before 0.1: NumPy
+coalesced neighbours per query while Rust deduplicated rows, an off-by-one in the
+Rust ratio index left ~11% of the value unallocated, and the kernel sorted scratch
+buffers sized for the full row count, dragging stale keys from the previous query
+into the deduplicated game. See the CHANGELOG.
 
 This is a heuristic, not a proof of identity. It defeats exact duplicates and
 near-duplicates (paraphrase with small edit distance in embedding space) up to

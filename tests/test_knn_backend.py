@@ -22,6 +22,15 @@ requires_rust = pytest.mark.skipif(
     reason="compiled dshap-python extension not installed; CI builds it before pytest",
 )
 
+# The Rust kernel packs ``(distance, row_index)`` into one ``u64`` so it can
+# sort with a single comparison, and distances are packed as ``f32``. The two
+# engines can therefore only agree exactly up to f32 distance resolution: two
+# rows closer than that may be ordered differently. That is the parity budget
+# on the deduplicated path. Every *axiom* (efficiency, clone payout) is still
+# asserted at 1e-12 per backend.
+_SYBIL_RTOL = 1e-7
+_SYBIL_ATOL = 1e-9
+
 
 def _dataset(n: int = 40, m: int = 9, dim: int = 4, classes: int = 3, seed: int = 0):
     rng = np.random.default_rng(seed)
@@ -142,26 +151,93 @@ def _sybil_fixture():
     return train, labels, queries, query_labels
 
 
+def test_sybil_dedup_is_first_seen_winner_take_all() -> None:
+    """Clones score zero and the first-seen row keeps the whole contribution.
+
+    ``sybil_epsilon`` is documented as first-seen winner-take-all, and this is
+    the NumPy check that the implementation matches the documentation. The old
+    code coalesced only *within a query's neighbourhood* and split the value
+    across the cluster, which paid clones and still left the total short of
+    ``nu_full``.
+    """
+    train, labels, queries, query_labels = _sybil_fixture()
+    result = knn_shapley(
+        train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="numpy"
+    )
+    assert result.phi[10] == 0.0
+    assert result.phi[11] == 0.0
+    # The row they clone is not penalised for being copied.
+    assert result.phi[2] > 0.0
+
+
+def test_sybil_dedup_matches_scoring_the_deduplicated_dataset() -> None:
+    """Deduplicating then scoring must equal scoring with dedup switched on.
+
+    This is the strongest statement of the contract that does not need the Rust
+    extension: the clones are removed from the game, so the unique rows must be
+    paid exactly what they would be paid in a dataset that never contained the
+    clones, and the reported ``nu_full`` is that deduplicated game's value.
+    """
+    train, labels, queries, query_labels = _sybil_fixture()
+    deduped = knn_shapley(
+        train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="numpy"
+    )
+
+    keep = np.delete(np.arange(20), [10, 11])
+    plain = knn_shapley(train[keep], labels[keep], queries, query_labels, k=5)
+
+    np.testing.assert_allclose(deduped.phi[keep], plain.phi, rtol=1e-12, atol=1e-12)
+    assert deduped.nu_full == pytest.approx(plain.nu_full, abs=1e-12)
+    assert float(deduped.phi.sum()) == pytest.approx(deduped.nu_full, abs=1e-12)
+
+
+def test_sybil_epsilon_zero_removes_exact_duplicates_only() -> None:
+    """``eps == 0`` is a usable setting, not a kill switch.
+
+    It used to mean different things on the two backends (Rust returned all
+    zeros; NumPy clustered per query). Both now remove rows at distance zero and
+    leave everything else alone.
+    """
+    train, labels, queries, query_labels = _sybil_fixture()
+    zero_eps = knn_shapley(
+        train, labels, queries, query_labels, k=5, sybil_epsilon=0.0, backend="numpy"
+    )
+    assert zero_eps.phi[10] == 0.0
+    assert zero_eps.phi[11] == 0.0
+    assert float(zero_eps.phi.sum()) == pytest.approx(zero_eps.nu_full, abs=1e-12)
+
+    # Rows that merely look similar are not clones at eps == 0.
+    similar = knn_shapley(
+        train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="numpy"
+    )
+    np.testing.assert_allclose(zero_eps.phi, similar.phi, rtol=1e-12, atol=1e-12)
+
+
+def test_sybil_epsilon_rejects_negative_and_non_finite() -> None:
+    train, labels, queries, query_labels = _sybil_fixture()
+    for bad in (-1e-9, float("nan"), float("inf")):
+        with pytest.raises(KNNShapleyError, match="sybil_epsilon"):
+            knn_shapley(
+                train,
+                labels,
+                queries,
+                query_labels,
+                k=5,
+                sybil_epsilon=bad,
+                backend="numpy",
+            )
+
+
 @requires_rust
-def test_sybil_paths_agree_on_the_contract_not_on_the_numbers() -> None:
-    """Both backends zero out clones. They disagree on how the rest splits.
+def test_parity_holds_with_sybil_dedup() -> None:
+    """Both backends must agree row for row on the dedup path.
 
-    ``sybil_epsilon`` means different things on the two paths:
-
-    * NumPy (``_sybil_col_coalesce``) groups near-duplicate *neighbours per
-      query* into clusters with mean utility, runs the recurrence over clusters,
-      and awards the cluster value to the first-seen member -- efficiency holds
-      over the deduplicated game.
-    * Rust (``filter_first_seen_unique_fast``) deduplicates rows once, up front,
-      and evaluates the recurrence on what is left.
-
-    Both are Sybil-resistant; they are not the same estimator. On this fixture
-    the per-row values differ by up to ~55%. That is exactly what this file
-    exists to surface, so it is pinned rather than hidden: the shared contract
-    is asserted below, and the numeric parity case is an explicit strict xfail
-    so a future change to either path cannot alter the divergence silently.
-
-    Operational consequence: settlement must run end to end on one backend.
+    They did not before. NumPy coalesced near-duplicate *neighbours per query*
+    while Rust deduplicated *rows* once up front: same flag, different
+    estimator, up to ~55% per-row divergence on this fixture. Behind that, the
+    Rust kernel also sorted a buffer sized for the *full* row count while the
+    game was only the unique rows, so stale keys from the previous query were
+    pulled into the game and payouts were scattered onto the wrong rows.
     """
     train, labels, queries, query_labels = _sybil_fixture()
     numpy_result = knn_shapley(
@@ -171,59 +247,54 @@ def test_sybil_paths_agree_on_the_contract_not_on_the_numbers() -> None:
         train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="rust"
     )
 
-    # 1. Clones receive nothing, on either path.
+    np.testing.assert_allclose(
+        rust_result.phi, numpy_result.phi, rtol=_SYBIL_RTOL, atol=_SYBIL_ATOL
+    )
+    assert rust_result.nu_full == pytest.approx(numpy_result.nu_full, abs=1e-12)
+
+    # Efficiency holds on both: nothing is left unallocated. This is the defect
+    # this work exists for -- the Rust backend used to return sum(phi) = 0.8162
+    # against nu_full = 0.92, silently stranding ~11% of the payout.
     for result in (numpy_result, rust_result):
+        assert float(result.phi.sum()) == pytest.approx(result.nu_full, abs=1e-12)
+        # Clones are paid exactly nothing.
         assert result.phi[10] == 0.0
         assert result.phi[11] == 0.0
 
-    # 2. NumPy conserves efficiency in *its own* game: it runs the recurrence
-    #    over the coalesced clusters and reports that game's value. (Comparing
-    #    NumPy's total to Rust's nu_full, as the old test did, compares two
-    #    different games.) Rust does not conserve it -- see the xfail below.
-    assert float(numpy_result.phi.sum()) == pytest.approx(numpy_result.nu_full, abs=1e-9)
-
 
 @requires_rust
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Value goes missing on the Rust sybil path: it reports nu_full for the "
-        "full set but scores only the deduplicated rows, so sum(phi)=0.8212 "
-        "against nu_full=0.92 on this fixture (~11% unallocated). That is an "
-        "accounting defect, not a rounding artifact -- settlement built on it "
-        "would under-pay the pool. See docs/SECURITY.md #14."
-    ),
-)
-def test_rust_sybil_path_conserves_efficiency() -> None:
-    """Σφ must equal the value the backend reports it distributed.
-
-    Efficiency is the axiom that makes payouts settle: if the reported nu_full
-    is higher than what the rows were awarded, the difference is lost. NumPy
-    satisfies this; Rust currently does not when dedup is active.
-    """
-    train, labels, queries, query_labels = _sybil_fixture()
-    rust_result = knn_shapley(
-        train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="rust"
-    )
-    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-9)
-
-
-@requires_rust
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Known divergence: NumPy coalesces near-duplicate neighbours per query "
-        "(mean-utility clusters), Rust deduplicates rows before the recurrence. "
-        "Aligning them changes payouts, so it needs a deliberate decision; see "
-        "docs/SECURITY.md #14."
-    ),
-)
-def test_parity_holds_with_sybil_coalescing() -> None:
+def test_parity_holds_with_sybil_epsilon_zero() -> None:
+    """``eps == 0`` must agree too, including that it is not a no-op."""
     train, labels, queries, query_labels = _sybil_fixture()
     numpy_result = knn_shapley(
-        train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="numpy"
+        train, labels, queries, query_labels, k=5, sybil_epsilon=0.0, backend="numpy"
     )
     rust_result = knn_shapley(
-        train, labels, queries, query_labels, k=5, sybil_epsilon=1e-9, backend="rust"
+        train, labels, queries, query_labels, k=5, sybil_epsilon=0.0, backend="rust"
     )
-    np.testing.assert_allclose(rust_result.phi, numpy_result.phi, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(
+        rust_result.phi, numpy_result.phi, rtol=_SYBIL_RTOL, atol=_SYBIL_ATOL
+    )
+    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-12)
+    assert rust_result.phi[10] == 0.0
+    assert rust_result.phi[11] == 0.0
+
+
+@requires_rust
+def test_parity_holds_with_sybil_epsilon_and_no_duplicates() -> None:
+    """A positive epsilon on distinct rows must not panic or drift.
+
+    The Rust exact mode indexed ``ratio[n_u - 1]`` on a vector of length
+    ``n - 1``; with nothing deduplicated that read one element past the end.
+    """
+    train, labels, queries, query_labels = _dataset(n=24, m=6, dim=4)
+    numpy_result = knn_shapley(
+        train, labels, queries, query_labels, k=4, sybil_epsilon=1e-6, backend="numpy"
+    )
+    rust_result = knn_shapley(
+        train, labels, queries, query_labels, k=4, sybil_epsilon=1e-6, backend="rust"
+    )
+    np.testing.assert_allclose(
+        rust_result.phi, numpy_result.phi, rtol=_SYBIL_RTOL, atol=_SYBIL_ATOL
+    )
+    assert float(rust_result.phi.sum()) == pytest.approx(rust_result.nu_full, abs=1e-12)

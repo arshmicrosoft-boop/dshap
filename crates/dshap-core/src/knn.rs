@@ -264,7 +264,10 @@ pub fn filter_first_seen_unique_fast(
     dim: usize,
     sybil_epsilon: f64,
 ) -> Vec<usize> {
-    if sybil_epsilon <= 0.0 || n_train == 0 {
+    // `eps == 0.0` is meaningful: it removes exact duplicates only (two rows are
+    // clones iff their distance is 0). Only a negative epsilon means "off", and
+    // the caller rejects negative values before we get here.
+    if n_train == 0 {
         return (0..n_train).collect();
     }
     let eps_sq = sybil_epsilon * sybil_epsilon;
@@ -334,6 +337,11 @@ pub fn filter_first_seen_unique_fast(
 /// relative L2 error against the exact path and no speedup (0.259s vs 0.232s at
 /// 25k x 500 x 64d). Kept solely to reproduce the negative result in
 /// `scripts/bench_frontier_accuracy.py`; do not use it for payouts.
+// `ratio` is `knn_ratio_vector(..)`, indexed by *sorted position*: `ratio[p]`
+// multiplies the difference between positions `p` and `p + 1`. A caller passing
+// a game of `n_u` players therefore needs at least `n_u - 1` entries; passing a
+// vector sized for the full row count is fine (it is longer, never shorter).
+//
 // The three trailing buffers are caller-owned scratch to avoid per-query
 // allocation; bundling them into a struct would only move the argument list.
 #[allow(clippy::too_many_arguments)]
@@ -344,8 +352,8 @@ pub fn knn_shapley_abel_fast(
     ratio: &[f64],
     k: usize,
     frontier_l: Option<usize>,
-    keys_buf: &mut [u64],  // reusable per-thread buffer of length n_u
-    s_buf: &mut [f64],     // reusable per-thread buffer of length n_u
+    keys_buf: &mut [u64],  // reusable per-thread buffer, at least n_u long
+    s_buf: &mut [f64],     // reusable per-thread buffer, at least n_u long
     local_phi: &mut [f64], // per-thread Shapley accumulator of length n_u
 ) {
     let n_u = q_dists.len();
@@ -353,36 +361,51 @@ pub fn knn_shapley_abel_fast(
         return;
     }
 
+    // The caller keeps these buffers alive across queries and sizes them for
+    // the *full* row count, while the Sybil path shrinks each game to the
+    // unique rows and can end up with `n_u < keys_buf.len()`. Every read and
+    // every sort below must therefore be confined to `keys[..n_u]`: sorting
+    // the whole buffer drags stale keys from the previous query into this
+    // game, duplicating row indices, collapsing the payout onto a single row
+    // and breaking efficiency (sum(phi) = 1.0 against nu_full = 0.5).
+    let keys = &mut keys_buf[..n_u];
+
     // 1. Pack (dist_f32_bits, index) into single u64 integers.
-    for i in 0..n_u {
-        keys_buf[i] = pack_dist_index_key(q_dists[i], i);
+    for (i, key) in keys.iter_mut().enumerate() {
+        *key = pack_dist_index_key(q_dists[i], i);
     }
 
     let l_cutoff = frontier_l.unwrap_or(n_u).clamp(1, n_u);
 
     if l_cutoff >= n_u {
         // 100% EXACT MODE: branchless u64 register sort, zero indirect lookups.
-        keys_buf.sort_unstable();
+        keys.sort_unstable();
 
-        let last_idx = unpack_index(keys_buf[n_u - 1]);
+        let last_idx = unpack_index(keys[n_u - 1]);
         s_buf[n_u - 1] = train_u_utilities[last_idx] / (n_u as f64);
 
         for pos in (0..n_u - 1).rev() {
-            let curr_idx = unpack_index(keys_buf[pos]);
-            let next_idx = unpack_index(keys_buf[pos + 1]);
+            let curr_idx = unpack_index(keys[pos]);
+            let next_idx = unpack_index(keys[pos + 1]);
             let diff = train_u_utilities[curr_idx] - train_u_utilities[next_idx];
-            s_buf[pos] = s_buf[pos + 1] + diff * ratio[pos + 1];
+            // `ratio[p]` belongs to the difference between sorted positions
+            // `p` and `p+1` (see `knn_ratio_vector`). Indexing `pos + 1` shifted
+            // the whole recurrence by one position: efficiency broke (sum phi
+            // came out short of nu(D)) and, when the caller passed a ratio
+            // vector sized for the full row count and nothing was deduplicated,
+            // the last iteration read one element past the end.
+            s_buf[pos] = s_buf[pos + 1] + diff * ratio[pos];
         }
 
         for pos in 0..n_u {
-            local_phi[unpack_index(keys_buf[pos])] += s_buf[pos];
+            local_phi[unpack_index(keys[pos])] += s_buf[pos];
         }
     } else {
         // EXPERIMENTAL QUICKSELECT MODE — measured and rejected (no speedup,
         // large error). See the module NOTE above / bench_frontier_accuracy.py.
         // Partition top `l_cutoff` nearest neighbors in O(N) linear time.
-        keys_buf.select_nth_unstable(l_cutoff);
-        let top_l = &mut keys_buf[..l_cutoff];
+        keys.select_nth_unstable(l_cutoff);
+        let top_l = &mut keys[..l_cutoff];
         top_l.sort_unstable();
 
         // Exact utility sum of the unsorted tail in O(N - L) without sorting it.
@@ -396,7 +419,7 @@ pub fn knn_shapley_abel_fast(
 
         // Abel boundary condition at rank L: expected s at position L given
         // tail mean utility u_tail_mean.
-        let idx_l = unpack_index(keys_buf[l_cutoff - 1]);
+        let idx_l = unpack_index(keys[l_cutoff - 1]);
         let u_l = train_u_utilities[idx_l];
         let inv_l = 1.0 / (l_cutoff as f64);
         let inv_n = 1.0 / (n_u as f64);
@@ -406,28 +429,28 @@ pub fn knn_shapley_abel_fast(
         // Exact backward recurrence over the sorted top-L elements only.
         let mut top_l_shapley_sum = s_boundary;
         for pos in (0..l_cutoff - 1).rev() {
-            let curr_idx = unpack_index(keys_buf[pos]);
-            let next_idx = unpack_index(keys_buf[pos + 1]);
+            let curr_idx = unpack_index(keys[pos]);
+            let next_idx = unpack_index(keys[pos + 1]);
             let diff = train_u_utilities[curr_idx] - train_u_utilities[next_idx];
-            let val = s_buf[pos + 1] + diff * ratio[pos + 1];
+            let val = s_buf[pos + 1] + diff * ratio[pos];
             s_buf[pos] = val;
             top_l_shapley_sum += val;
         }
 
         for pos in 0..l_cutoff {
-            local_phi[unpack_index(keys_buf[pos])] += s_buf[pos];
+            local_phi[unpack_index(keys[pos])] += s_buf[pos];
         }
 
         // Distribute exact residual so Efficiency holds: sum phi_i == v(D).
         let k_eff = k.min(n_u);
         let mut v_d = 0.0f64;
         for pos in 0..k_eff {
-            v_d += train_u_utilities[unpack_index(keys_buf[pos])];
+            v_d += train_u_utilities[unpack_index(keys[pos])];
         }
         v_d /= k as f64;
 
         let residual_tail_shapley = (v_d - top_l_shapley_sum) / tail_count;
-        for &key in &keys_buf[l_cutoff..] {
+        for &key in &keys[l_cutoff..] {
             local_phi[unpack_index(key)] += residual_tail_shapley;
         }
     }
@@ -656,16 +679,12 @@ pub fn knn_shapley_with_utility(
     // Mathematically identical to brute-force O(N^2 * D) pairwise checking:
     // ||x_i - x_j||_2 <= eps  ==>  | ||x_i||_2 - ||x_j||_2 | <= eps.
     let is_unique = if let Some(eps) = sybil_epsilon {
-        if eps > 0.0 {
-            let unique_idx = filter_first_seen_unique_fast(train, n, dim, eps);
-            let mut mask = vec![false; n];
-            for &i in &unique_idx {
-                mask[i] = true;
-            }
-            mask
-        } else {
-            vec![true; n]
+        let unique_idx = filter_first_seen_unique_fast(train, n, dim, eps);
+        let mut mask = vec![false; n];
+        for &i in &unique_idx {
+            mask[i] = true;
         }
+        mask
     } else {
         vec![true; n]
     };
@@ -930,9 +949,11 @@ pub fn knn_shapley_with_utility(
                     }
                 }
             }
-        } else if let Some(eps) = sybil_epsilon
-            && eps > 0.0
-        {
+        } else if sybil_epsilon.is_some() {
+            // `Some(eps)` -- including eps == 0.0, which removes exact
+            // duplicates. This used to require `eps > 0.0`, so `Some(0.0)` fell
+            // through *both* branches and returned an all-zero result while
+            // still reporting a non-zero nu_full.
             // ---- 2b. Sybil mode: first-seen dedup + Abel quickselect ----
             for qi in 0..b_len {
                 let yq = q_targets[start + qi];
@@ -1313,17 +1334,213 @@ mod tests {
             "clones collectively received {clone_total}, expected 0.0"
         );
 
-        // First-seen row keeps its FULL cluster value (clones get 0), so
-        // dedup_total >= base_total is correct: clones no longer steal from
-        // the original author.
-        let base_total = base.phi[0] + base.phi[1] + base.phi[2];
+        // Without dedup the cluster's 1.0 of value was split four ways: the
+        // author got 0.25 and the two clones collected 0.5 between them, which
+        // is the farming payoff. With first-seen winner-take-all the author
+        // takes the cluster's whole contribution (0.5) and the clones take
+        // nothing, so the farm no longer pays -- and, importantly, the author
+        // is not made worse off than their own undedup share.
         let dedup_total = discounted.phi[0]; // clones are 0
         assert!(
-            dedup_total >= base_total - 1e-9,
+            dedup_total >= base.phi[0] - 1e-9,
             "first-seen row underpaid: dedup={} base={}",
             dedup_total,
-            base_total
+            base.phi[0]
         );
+        // ...and cloning must not conjure value: the author cannot end up with
+        // more than the cluster was paid before cloning was discounted.
+        let base_cluster = base.phi[0] + base.phi[1] + base.phi[2];
+        assert!(
+            dedup_total <= base_cluster + 1e-9,
+            "dedup inflated the cluster payout: dedup={} base={}",
+            dedup_total,
+            base_cluster
+        );
+        assert!(
+            base.phi[1] > 0.0 && base.phi[2] > 0.0,
+            "fixture no longer exercises farming: clones got {:?} and {:?}",
+            base.phi[1],
+            base.phi[2]
+        );
+    }
+
+    #[test]
+    fn sybil_dedup_conserves_efficiency_beyond_ratio_collision() {
+        // Regression for an off-by-one in the Abel kernel's ratio index.
+        //
+        // `ratio[p]` belongs to sorted position `p`, but the exact mode used
+        // `ratio[p + 1]`. With k == 3 the two happen to be equal for the first
+        // few positions (min(3,1)/1/3 == min(3,2)/2/3), which is why the
+        // existing three-row fixture above never noticed. With k == 2 and
+        // enough players the shift is visible and Efficiency breaks.
+        //
+        // Five distinct rows at distance 0..4 from the query, k = 2. Nothing is
+        // deduplicated (so the game still has n_u = 5 == n players, which is
+        // what puts the shifted index one past the end of `ratio`), and the
+        // two ratio conventions diverge from sorted position 2 onwards.
+        let train = vec![0.0f64, 1.0, 2.0, 3.0, 4.0];
+        let train_t = vec![1.0f64, 0.0, 1.0, 0.0, 1.0];
+        let queries = vec![0.0f64];
+        let query_t = vec![1.0f64];
+        let result = knn_shapley_with_utility(
+            &train,
+            &train_t,
+            5,
+            1,
+            &queries,
+            &query_t,
+            1,
+            1,
+            2,
+            None,
+            None,
+            0,
+            UtilityKernel::DiscreteMatch,
+            Some(1e-9), // dedup enabled, nothing dropped
+            None,
+            None,
+        )
+        .unwrap();
+
+        let total: f64 = result.phi.iter().sum();
+        assert!(
+            (total - result.nu_full).abs() < 1e-9,
+            "efficiency violated: sum={total} nu_full={}",
+            result.nu_full
+        );
+    }
+
+    #[test]
+    fn sybil_with_no_duplicates_does_not_panic_and_conserves() {
+        // `sybil_epsilon = Some(_)` used to index `ratio[n - 1]` on a vector of
+        // length `n - 1` whenever nothing was dropped: an out-of-bounds panic
+        // reachable from Python by passing a positive epsilon on distinct rows.
+        let train = vec![0.0f64, 10.0, 20.0, 30.0];
+        let train_t = vec![1.0f64, 0.0, 1.0, 0.0];
+        let queries = vec![0.0f64];
+        let query_t = vec![1.0f64];
+        let result = knn_shapley_with_utility(
+            &train,
+            &train_t,
+            4,
+            1,
+            &queries,
+            &query_t,
+            1,
+            1,
+            2,
+            None,
+            None,
+            0,
+            UtilityKernel::DiscreteMatch,
+            Some(1e-6),
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(result.phi.len(), 4);
+        let total: f64 = result.phi.iter().sum();
+        assert!(
+            (total - result.nu_full).abs() < 1e-9,
+            "efficiency violated: sum={total} nu_full={}",
+            result.nu_full
+        );
+    }
+
+    #[test]
+    fn sybil_epsilon_zero_removes_exact_duplicates_only() {
+        // `Some(0.0)` used to fall through both branches and return all zeros
+        // with a non-zero nu_full: a silent payout wipe. Rows 0 and 1 are exact
+        // duplicates, so the clone must get nothing and row 0 must keep playing.
+        let train = vec![0.0f64, 0.0, 5.0, 9.0];
+        let train_t = vec![1.0f64, 1.0, 0.0, 1.0];
+        let queries = vec![0.0f64];
+        let query_t = vec![1.0f64];
+
+        let result = knn_shapley_with_utility(
+            &train,
+            &train_t,
+            4,
+            1,
+            &queries,
+            &query_t,
+            1,
+            1,
+            2,
+            None,
+            None,
+            0,
+            UtilityKernel::DiscreteMatch,
+            Some(0.0),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // The game is played over rows {0, 2, 3} in distance order with
+        // utilities [1, 0, 1], k = 2 and ratios [0.5, 0.5, 1/3]:
+        //   s[2] = 1/3, s[1] = 1/3 - 1/2 = -1/6, s[0] = -1/6 + 1/2 = 1/3.
+        // nu(D_unique) is the mean of the top-2 utilities, (1 + 0) / 2 = 0.5.
+        assert!((result.phi[0] - 1.0 / 3.0).abs() < 1e-12, "{:?}", result.phi);
+        assert!(result.phi[1].abs() < 1e-12, "clone must receive 0.0");
+        // Negative Shapley values are legitimate in a top-K game: row 2 crowds
+        // a neighbour out of the neighbourhood.
+        assert!((result.phi[2] + 1.0 / 6.0).abs() < 1e-12, "{:?}", result.phi);
+        assert!((result.phi[3] - 1.0 / 3.0).abs() < 1e-12, "{:?}", result.phi);
+
+        assert!((result.nu_full - 0.5).abs() < 1e-12, "{}", result.nu_full);
+        let total: f64 = result.phi.iter().sum();
+        assert!(
+            (total - result.nu_full).abs() < 1e-12,
+            "efficiency violated: sum={total} nu_full={}",
+            result.nu_full
+        );
+        assert!(total > 0.0, "an all-zero payout is the bug");
+    }
+
+    #[test]
+    fn abel_kernel_ignores_reused_buffer_tail() {
+        // The Sybil path hands `knn_shapley_abel_fast` buffers sized for the
+        // full row count while the game is only `n_u` rows, and it reuses them
+        // across queries. Sorting the whole buffer pulled stale keys from the
+        // previous query into the game: index 0 appeared twice, the whole
+        // payout collapsed onto row 0 and efficiency broke. Reused oversized
+        // buffers must give exactly the same answer as snug ones.
+        let dists = [0.0f64, 25.0, 81.0];
+        let utils = [1.0f64, 0.0, 1.0];
+        let ratios = knn_ratio_vector(4, 2).unwrap();
+
+        let mut snug_keys = vec![0u64; 3];
+        let mut snug_s = vec![0.0f64; 3];
+        let mut snug_phi = vec![0.0f64; 3];
+        knn_shapley_abel_fast(
+            &dists,
+            &utils,
+            2.0,
+            &ratios,
+            2,
+            None,
+            &mut snug_keys,
+            &mut snug_s,
+            &mut snug_phi,
+        );
+
+        // Same game through oversized buffers dirtied by an earlier query.
+        let mut keys = vec![0x41C8_0000_0000_0003u64; 64];
+        let mut s = vec![7.0f64; 64];
+        let mut phi = vec![0.0f64; 3];
+        knn_shapley_abel_fast(
+            &dists, &utils, 2.0, &ratios, 2, None, &mut keys, &mut s, &mut phi,
+        );
+
+        assert_eq!(phi, snug_phi);
+        assert!((phi[0] - 1.0 / 3.0).abs() < 1e-12, "{phi:?}");
+        assert!((phi[1] + 1.0 / 6.0).abs() < 1e-12, "{phi:?}");
+        assert!((phi[2] - 1.0 / 3.0).abs() < 1e-12, "{phi:?}");
+        // nu(D) for k = 2 over utilities [1, 0, 1] is the top-2 mean, 0.5.
+        let total: f64 = phi.iter().sum();
+        assert!((total - 0.5).abs() < 1e-12, "sum={total}");
     }
 
     #[test]
@@ -1437,7 +1654,7 @@ mod tests {
 
     #[test]
     fn score_clamp_rejects_non_finite_values_instead_of_panicking() {
-        let mut phi = vec![1.0, f64::NAN, 2.0];
+        let phi = vec![1.0, f64::NAN, 2.0];
         let err = apply_score_clamp(&phi, None).expect_err("NaN must be rejected");
         assert!(format!("{err}").contains("non-finite"));
     }

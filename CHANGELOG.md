@@ -79,19 +79,45 @@ shipped under a tag yet.
 - CI installs Solidity dependencies via `forge soldeer install`; the job claimed
   OpenZeppelin was vendored, but `contracts/lib/` is gitignored.
 
-### Known divergence
+### Fixed (Sybil path)
 
-- **The two KNN backends implement Sybil resistance differently.** NumPy
-  coalesces near-duplicate neighbours per query into mean-utility clusters and
-  pays the first-seen member; Rust deduplicates rows once before the recurrence.
-  Both zero out clones, neither agrees on the rest (up to ~55% per row on a
-  fixture with exact duplicates), and the Rust path additionally loses value:
-  it reports `nu_full = 0.92` while its rows sum to `0.8212`, so ~11% is never
-  allocated. `tests/test_knn_backend.py` asserts the shared contract and pins
-  the numeric divergence *and* the efficiency gap as strict `xfail`s, and
-  `docs/SECURITY.md` §14 spells out the settlement consequence. Unifying them is
-  a payout change and needs a deliberate decision; until then, do not settle
-  Rust-scored `sybil_epsilon` results.
+- **The Abel recurrence indexed the ratio vector one position off.** `ratio[p]`
+  multiplies the difference between sorted positions `p` and `p+1`, but the exact
+  mode read `ratio[p + 1]` (`crates/dshap-core/src/knn.rs`). Two consequences,
+  both reachable from Python with `sybil_epsilon` set: Efficiency broke — on the
+  parity fixture the rows summed to `0.8212` against a reported `nu_full` of
+  `0.92`, so ~11% of the value was never allocated — and when nothing was
+  deduplicated the last iteration read `ratio[n - 1]` on a vector of length
+  `n - 1`, an out-of-bounds panic. Existing Rust coverage missed it because the
+  three-row fixture used `k = 3`, where `min(3,1)/1/3 == min(3,2)/2/3` makes the
+  shift invisible. Three regression tests now cover it.
+- **`sybil_epsilon = 0.0` was a silent payout wipe on the Rust backend.** The
+  branch required `eps > 0.0`, so `Some(0.0)` fell through *both* code paths and
+  returned an all-zero `phi` next to a non-zero `nu_full`. It now means what it
+  looks like: exact duplicates (distance zero) are removed, everything else is
+  kept.
+- **The Abel kernel sorted scratch buffers sized for the full row count.** The
+  deduplicated path hands `knn_shapley_abel_fast` buffers allocated once for the
+  whole training set, but plays a smaller game (`n_unique < n`) and reuses those
+  buffers across queries. The kernel packed the keys and then sorted the *whole*
+  buffer, so stale keys from the previous query were dragged into the current
+  game: row indices appeared twice, the payout collapsed onto a single row
+  (`phi = [1.0, 0, 0, 0]` against `nu_full = 0.5`) and Efficiency broke while
+  still returning a plausible total. Every read and sort is now confined to
+  `keys[..n_unique]`, and a regression test drives the kernel through
+  deliberately dirtied oversized buffers.
+- **The two KNN backends implemented Sybil resistance differently.** NumPy
+  coalesced near-duplicate *neighbours per query* into mean-utility clusters;
+  Rust deduplicated *rows* once, before the recurrence. Same flag, two
+  estimators, up to ~55% per-row divergence on a fixture with exact duplicates.
+  NumPy now does the documented thing — first-seen winner-take-all over the
+  training set, the earliest attested row keeps the whole contribution and every
+  clone scores zero — so both backends agree row for row, `nu_full` is
+  `nu(D_unique)` (the game the values were computed on), and Efficiency is exact.
+  The two strict `xfail`s that pinned the old divergence are now passing parity
+  tests, held to `rtol=1e-7` — the floor imposed by the Rust kernel packing
+  distances as `f32` for its single-comparison sort — while efficiency and the
+  zero clone payout are asserted at `1e-12` on each backend independently.
 
 ### Changed
 
@@ -99,9 +125,9 @@ shipped under a tag yet.
   point — the wheel is built by hatchling — but its name made `pip install .`,
   `python -m build` and most editors assume a setuptools build that does not
   exist. `ROOT` now resolves one level up.
-- The README's test counts were stale (it claimed 210 Python tests; the runnable
-  suite collects 253, of which 248 pass and 5 skip without the compiled
-  extension) and it documented a module that does not exist (`src/dshap/consensus/bft.py`; validator aggregation lives in
+- The README's test counts were stale (it claimed 210 Python tests; the suite
+  collects 264 with the compiled extension, and 252 pass with 7 skipping in a
+  source checkout without it) and it documented a module that does not exist (`src/dshap/consensus/bft.py`; validator aggregation lives in
   `src/dshap/aggregate.py`). Counts are now per-suite and reproducible.
 - `LockUnavailable` renamed to `LockUnavailableError` for consistency with the
   rest of the error hierarchy.
