@@ -18,6 +18,13 @@
 //! `light-poseidon` / `ark-*` appear only as `dev`-dependencies and never enter
 //! the deployed artifact.
 
+// `stylus-proc` expands `#[entrypoint]` and `#[external]` into items that name
+// `alloc::vec::Vec`, and `alloc` is not in the extern prelude unless it is
+// declared. Without this, the wasm32 type-check fails with E0432/E0433
+// ("unresolved import `alloc`") on every entrypoint -- the compiler's own
+// suggestion is to add exactly this line.
+extern crate alloc;
+
 use sha2::{Digest, Sha256};
 
 pub mod fr;
