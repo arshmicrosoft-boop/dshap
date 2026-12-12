@@ -355,7 +355,11 @@ mod stylus {
             else {
                 return B256::ZERO;
             };
-            B256::from(super::compute_oz_leaf_hash(idx, account.as_slice(), bps))
+            // `Address` is `FixedBytes<20>`; pass the array itself rather than
+            // `as_slice()`, which yields `&[u8]` and does not match the
+            // `&[u8; 20]` parameter. Only the wasm32 build compiles this block,
+            // which is why the mismatch surfaced there and nowhere else.
+            B256::from(super::compute_oz_leaf_hash(idx, &account.0, bps))
         }
 
         /// Hamilton largest-remainder apportionment to exactly `target_bps`.
