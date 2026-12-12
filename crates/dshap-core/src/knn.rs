@@ -352,8 +352,8 @@ pub fn knn_shapley_abel_fast(
     ratio: &[f64],
     k: usize,
     frontier_l: Option<usize>,
-    keys_buf: &mut [u64],  // reusable per-thread buffer of length n_u
-    s_buf: &mut [f64],     // reusable per-thread buffer of length n_u
+    keys_buf: &mut [u64],  // reusable per-thread buffer, at least n_u long
+    s_buf: &mut [f64],     // reusable per-thread buffer, at least n_u long
     local_phi: &mut [f64], // per-thread Shapley accumulator of length n_u
 ) {
     let n_u = q_dists.len();
@@ -1334,16 +1334,33 @@ mod tests {
             "clones collectively received {clone_total}, expected 0.0"
         );
 
-        // First-seen row keeps its FULL cluster value (clones get 0), so
-        // dedup_total >= base_total is correct: clones no longer steal from
-        // the original author.
-        let base_total = base.phi[0] + base.phi[1] + base.phi[2];
+        // Without dedup the cluster's 1.0 of value was split four ways: the
+        // author got 0.25 and the two clones collected 0.5 between them, which
+        // is the farming payoff. With first-seen winner-take-all the author
+        // takes the cluster's whole contribution (0.5) and the clones take
+        // nothing, so the farm no longer pays -- and, importantly, the author
+        // is not made worse off than their own undedup share.
         let dedup_total = discounted.phi[0]; // clones are 0
         assert!(
-            dedup_total >= base_total - 1e-9,
+            dedup_total >= base.phi[0] - 1e-9,
             "first-seen row underpaid: dedup={} base={}",
             dedup_total,
-            base_total
+            base.phi[0]
+        );
+        // ...and cloning must not conjure value: the author cannot end up with
+        // more than the cluster was paid before cloning was discounted.
+        let base_cluster = base.phi[0] + base.phi[1] + base.phi[2];
+        assert!(
+            dedup_total <= base_cluster + 1e-9,
+            "dedup inflated the cluster payout: dedup={} base={}",
+            dedup_total,
+            base_cluster
+        );
+        assert!(
+            base.phi[1] > 0.0 && base.phi[2] > 0.0,
+            "fixture no longer exercises farming: clones got {:?} and {:?}",
+            base.phi[1],
+            base.phi[2]
         );
     }
 
@@ -1521,8 +1538,9 @@ mod tests {
         assert!((phi[0] - 1.0 / 3.0).abs() < 1e-12, "{phi:?}");
         assert!((phi[1] + 1.0 / 6.0).abs() < 1e-12, "{phi:?}");
         assert!((phi[2] - 1.0 / 3.0).abs() < 1e-12, "{phi:?}");
+        // nu(D) for k = 2 over utilities [1, 0, 1] is the top-2 mean, 0.5.
         let total: f64 = phi.iter().sum();
-        assert!((total - 2.0 / 3.0).abs() < 1e-12, "sum={total}");
+        assert!((total - 0.5).abs() < 1e-12, "sum={total}");
     }
 
     #[test]
