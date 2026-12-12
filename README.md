@@ -236,6 +236,8 @@ because changing either would strand funds.
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Development setup and the bar for a PR |
 | [`CHANGELOG.md`](CHANGELOG.md) | What changed, and why |
 
+[![Architecture diagram of soggybiscuits02/dshap](https://gitdiagram.com/soggybiscuits02/dshap/diagram.png)](https://gitdiagram.com/soggybiscuits02/dshap?utm_source=readme&utm_medium=picture)
+
 ## License
 
 Apache License 2.0 — see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).
