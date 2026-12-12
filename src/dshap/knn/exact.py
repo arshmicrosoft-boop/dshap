@@ -110,90 +110,53 @@ def _targets(values: npt.ArrayLike, name: str) -> npt.NDArray[np.float64]:
     return value
 
 
-def _sybil_col_coalesce(
-    x: np.ndarray,
-    col_order: np.ndarray,      # (n,) row indices sorted by distance
-    col_dist: np.ndarray,       # (n,) sorted distances
-    col_utils: np.ndarray,      # (n,) utilities in distance order
-    eps: float,
-    k: int,
-    phi_sum: np.ndarray,        # (n,) mutable, accumulated in place
-) -> float:
-    """Case-B Sybil resistance: pre-recurrence cluster coalescing for one column.
+def _first_seen_unique_mask(
+    x: npt.NDArray[np.float64], eps: float
+) -> npt.NDArray[np.bool_]:
+    """Mark the first-seen representative of every near-duplicate cluster.
 
-    Groups contiguous near-duplicate neighbours (within ``eps`` euclidean
-    distance of the cluster anchor) into representative clusters, computes each
-    cluster's mean utility ``ū(C_r) = (1/|C_r|) Σ u(z, z_val)``, runs the exact
-    1-D backward recurrence over the ``n_clusters`` unique clusters, and
-    awards 100% of ``φ(C_r)`` to the first-seen member (lowest original row
-    index) and 0.0 to every clone.
+    ``True`` means the row is kept. This mirrors ``filter_first_seen_unique_fast``
+    in ``crates/dshap-core/src/knn.rs``, which is what makes the two backends
+    agree on this path:
 
-    This preserves the Efficiency Axiom exactly
-    (``Σ φ_i ≡ ν(D_dedup) − ν(∅)``) and prevents K-neighborhood griefing: 100
-    Sybil clones occupy only **one** slot in the top-``K`` and receive zero
-    payout, so copycats cannot farm the reward.
+    * rows are visited in ascending index order -- earliest commitment first, so
+      the earliest attested row of a cluster always wins;
+    * a row is dropped iff an *already kept* row lies within ``eps`` euclidean
+      distance of it, and every dropped row is a clone;
+    * ``eps == 0`` still does work: it removes exact duplicates only (distance
+      zero) rather than disabling deduplication.
 
-    Returns the coalesced full-coalition value ``ν(D_dedup)`` for this column,
-    to be added to ``full_total``.
+    Clones never enter a K-neighbourhood and never receive value, so copying an
+    honest row cannot farm payout and cannot crowd honest rows out of the top-K.
+
+    Candidates are restricted by the reverse triangle inequality -- a row within
+    ``eps`` of row ``j`` has a norm in ``[|x_j| - eps, |x_j| + eps]`` -- the same
+    prune the Rust kernel performs with a BTreeMap over norms. Cost is
+    ``O(N log N)`` plus the (usually tiny) norm windows; only a large ``eps``
+    relative to the data's spread degrades it toward ``O(N^2)``.
     """
-    import math
+    n = x.shape[0]
+    keep = np.zeros(n, dtype=bool)
+    if n == 0:
+        return keep
 
-    n = col_order.shape[0]
-    # 1. Coalesce into contiguous clusters.
-    cluster_member_positions = []
-    cluster_mean_utils = []
-    cluster_sizes = []
-    i = 0
-    while i < n:
-        anchor_dist = math.sqrt(max(col_dist[i], 0.0))
-        j = i + 1
-        while j < n:
-            if math.sqrt(max(col_dist[j], 0.0)) > anchor_dist + eps:
-                break
-            diff = x[col_order[i]] - x[col_order[j]]
-            if math.sqrt(float(np.dot(diff, diff))) <= eps:
-                j += 1
-            else:
-                break
-        cluster_member_positions.append(np.arange(i, j))
-        cluster_mean_utils.append(float(np.mean(col_utils[i:j])))
-        cluster_sizes.append(j - i)
-        i = j
+    norms = np.sqrt(np.einsum("ij,ij->i", x, x))
+    by_norm = np.argsort(norms, kind="stable")
+    sorted_norms = norms[by_norm]
+    eps_sq = eps * eps
 
-    n_clusters = len(cluster_mean_utils)
-    if n_clusters == 0:
-        return 0.0
-
-    # 2. Full coalition over coalesced clusters: ν(D_dedup).
-    kk = min(k, n_clusters)
-    nu_full_col = float(np.sum(cluster_mean_utils[:kk]) / kk)
-
-    # 3. Exact 1-D backward recurrence over clusters.
-    cm = np.asarray(cluster_mean_utils, dtype=np.float64)
-    base = cm[-1] / n_clusters
-    if n_clusters > 1:
-        difference = cm[:-1] - cm[1:]
-        ratios = knn_ratio_vector(n_clusters, k)
-        difference = difference * ratios
-        values = np.cumsum(difference[::-1])[::-1]
-    else:
-        values = np.empty(0, dtype=np.float64)
-    cluster_stack = np.empty(n_clusters, dtype=np.float64)
-    if n_clusters > 1:
-        cluster_stack[:-1] = values + base
-    cluster_stack[-1] = base
-
-    # 4. Scatter φ(C_r) to the first-seen member only; clones get 0.0.
-    # First-seen = member with the lowest original row index (i.e. earliest
-    # submission, since the caller orders rows by commitment timestamp).
-    for c in range(n_clusters):
-        member_rows = col_order[cluster_member_positions[c]]
-        first_seen_local = int(np.argmin(member_rows))
-        first_seen_row = int(member_rows[first_seen_local])
-        phi_sum[first_seen_row] += cluster_stack[c]
-        # Other members receive nothing — cloning yields zero net payout gain.
-
-    return nu_full_col
+    for j in range(n):
+        lo = int(np.searchsorted(sorted_norms, norms[j] - eps, side="left"))
+        hi = int(np.searchsorted(sorted_norms, norms[j] + eps, side="right"))
+        if hi > lo:
+            candidates = by_norm[lo:hi]
+            candidates = candidates[keep[candidates]]
+            if candidates.size:
+                delta = x[candidates] - x[j]
+                if bool(np.any(np.einsum("ij,ij->i", delta, delta) <= eps_sq)):
+                    continue  # clone of a row that was already accepted
+        keep[j] = True
+    return keep
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,7 +185,11 @@ class KNNShapleyResult:
     """``additive`` when ``N < K`` and the closed form applies."""
 
     nu_full: float
-    """Mean utility of the full training set over the queries; ``nu(())`` is 0."""
+    """Mean utility of the training set over the queries; ``nu(())`` is 0.
+
+    With ``sybil_epsilon`` set this is ``nu(D_unique)`` -- the game the values
+    were computed on -- so ``phi.sum() == nu_full`` still holds exactly.
+    """
 
     utility: str = "discrete"
     """Which utility kernel produced the values (e.g. ``discrete``, ``l1:0.5``)."""
@@ -472,12 +439,15 @@ def knn_shapley(
             precomputed utilities, e.g. RLHF rewards or TRAK scores), or a
             callable ``fn(y_train, y_query) -> ndarray`` aligned with
             ``train_labels``.
-        sybil_epsilon: If set, neighbours within this euclidean distance of a
-            cluster's nearest member form a Sybil cluster. The first-seen
-            member (lowest original row index, i.e. earliest commitment
-            timestamp) receives 100% of the cluster's Shapley value; every
-            later copy receives 0.0 and is excluded from the K-neighborhood.
-            Ignored in the additive (``N < K``) branch.
+        sybil_epsilon: If set, run first-seen deduplication before scoring. A
+            row is a clone when an already-kept row (lowest original row index
+            first, i.e. earliest commitment timestamp) is within this euclidean
+            distance of it; clones are removed from the game, receive exactly
+            0.0, and never occupy a K-neighborhood slot. The first-seen row
+            keeps the whole contribution, and ``nu_full`` becomes
+            ``nu(D_unique)`` so efficiency still holds exactly. ``0.0`` is
+            meaningful: it removes exact duplicates only. Ignored in the
+            additive (``N < K``) branch.
         score_clamp: If set, reject the result when any single row's Shapley
             value exceeds ``score_clamp * median(phi)``. A single row
             contributing >3x the median is almost always poisoned data or
@@ -596,6 +566,12 @@ def knn_shapley(
         )
     ratios = knn_ratio_vector(n, k)
     x_norm = np.einsum("ij,ij->i", x, x)
+    # Deduplication is a property of the training set, not of a query: compute
+    # it once. Clones are removed from the game entirely, exactly as
+    # `filter_first_seen_unique_fast` does in the Rust kernel.
+    unique_mask = (
+        _first_seen_unique_mask(x, sybil_epsilon) if sybil_epsilon is not None else None
+    )
 
     phi_sum = np.zeros(n, dtype=np.float64)
     full_total = 0.0
@@ -624,25 +600,30 @@ def knn_shapley(
             indicators = np.empty((n, stop - start), dtype=np.float64)
             for qi in range(stop - start):
                 indicators[:, qi] = _utility_vector(utility, ordered[:, qi], y_batch[qi])
-        if sybil_epsilon is not None:
-            # Case B: pre-recurrence cluster coalescing, per query column.
-            # Near-duplicate neighbours occupy ONE K-slot; each member receives
-            # φ(C_r)/|C_r|, preserving Efficiency exactly.
+        if unique_mask is not None:
+            # Case B: first-seen deduplication, evaluated once over the training
+            # set. The recurrence runs over the unique rows only, so a clone
+            # occupies no K-slot and receives nothing; the first-seen row keeps
+            # the whole contribution. nu_full is therefore nu(D_unique) -- the
+            # game the Shapley values were computed on -- which is what keeps
+            # Efficiency exact instead of leaking the clones' share.
             for qi_local in range(stop - start):
                 col_order = order32[:, qi_local]
-                # Sorted distances must align with col_order (distance[:, qi]
-                # is in original row order, not sorted order).
-                col_dist = distance[col_order, qi_local]
-                col_utils = indicators[:, qi_local]
-                full_total += _sybil_col_coalesce(
-                    x,
-                    col_order,
-                    col_dist,
-                    col_utils,
-                    sybil_epsilon,
-                    k,
-                    phi_sum,
-                )
+                positions = np.flatnonzero(unique_mask[col_order])
+                rows = col_order[positions]
+                utils_col = indicators[positions, qi_local]
+
+                m_u = rows.shape[0]
+                base = utils_col[-1] / m_u
+                stack = np.empty(m_u, dtype=np.float64)
+                if m_u > 1:
+                    difference = (utils_col[:-1] - utils_col[1:]) * ratios[: m_u - 1]
+                    stack[:-1] = np.cumsum(difference[::-1])[::-1] + base
+                stack[-1] = base
+
+                phi_sum[rows] += stack
+                kk = min(k, m_u)
+                full_total += float(utils_col[:kk].sum() / kk)
             del distance, order, indicators
         else:
             # The full coalition uses the K nearest neighbours for every query.

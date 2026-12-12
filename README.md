@@ -82,14 +82,14 @@ Run it yourself; these are the numbers from a clean checkout of this commit.
 
 | Suite | Command | Result |
 | :--- | :--- | :--- |
-| Python engine | `pytest` | **248 passed**, 5 skipped¹ — **78.6%** branch coverage |
+| Python engine | `pytest` | **252 passed**, 7 skipped¹ — **78.7%** branch coverage |
 | Lint | `ruff check .` | clean |
 | Types | `mypy` (strict) | clean, 28 modules |
-| Rust core | `cargo test --all --release` | 113 `#[test]` functions, efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
+| Rust core | `cargo test --all --release` | 116 `#[test]` functions, efficiency conservation, thread-invariance, RFC 6962 + OpenZeppelin byte vectors |
 | Stylus WASM | `cargo test -p dshap-stylus` | 45 of those tests: BN254/Poseidon parity, Merkle verification, ABI narrowing |
 | Solidity | `forge test --fuzz-runs 10000` | 97 test functions: stateful invariants, reentrancy, double-claim, fee-on-transfer tokens, bonded-challenge lifecycle |
 
-¹ The 5 skipped tests exercise the compiled `dshap_python` extension and skip
+¹ The 7 skipped tests exercise the compiled `dshap_python` extension and skip
 when it is absent. With `maturin develop` they run too.
 
 The Rust and Solidity suites run in CI (`rust-core-and-invariants`,

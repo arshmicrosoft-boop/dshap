@@ -79,19 +79,33 @@ shipped under a tag yet.
 - CI installs Solidity dependencies via `forge soldeer install`; the job claimed
   OpenZeppelin was vendored, but `contracts/lib/` is gitignored.
 
-### Known divergence
+### Fixed (Sybil path)
 
-- **The two KNN backends implement Sybil resistance differently.** NumPy
-  coalesces near-duplicate neighbours per query into mean-utility clusters and
-  pays the first-seen member; Rust deduplicates rows once before the recurrence.
-  Both zero out clones, neither agrees on the rest (up to ~55% per row on a
-  fixture with exact duplicates), and the Rust path additionally loses value:
-  it reports `nu_full = 0.92` while its rows sum to `0.8212`, so ~11% is never
-  allocated. `tests/test_knn_backend.py` asserts the shared contract and pins
-  the numeric divergence *and* the efficiency gap as strict `xfail`s, and
-  `docs/SECURITY.md` §14 spells out the settlement consequence. Unifying them is
-  a payout change and needs a deliberate decision; until then, do not settle
-  Rust-scored `sybil_epsilon` results.
+- **The Abel recurrence indexed the ratio vector one position off.** `ratio[p]`
+  multiplies the difference between sorted positions `p` and `p+1`, but the exact
+  mode read `ratio[p + 1]` (`crates/dshap-core/src/knn.rs`). Two consequences,
+  both reachable from Python with `sybil_epsilon` set: Efficiency broke — on the
+  parity fixture the rows summed to `0.8212` against a reported `nu_full` of
+  `0.92`, so ~11% of the value was never allocated — and when nothing was
+  deduplicated the last iteration read `ratio[n - 1]` on a vector of length
+  `n - 1`, an out-of-bounds panic. Existing Rust coverage missed it because the
+  three-row fixture used `k = 3`, where `min(3,1)/1/3 == min(3,2)/2/3` makes the
+  shift invisible. Three regression tests now cover it.
+- **`sybil_epsilon = 0.0` was a silent payout wipe on the Rust backend.** The
+  branch required `eps > 0.0`, so `Some(0.0)` fell through *both* code paths and
+  returned an all-zero `phi` next to a non-zero `nu_full`. It now means what it
+  looks like: exact duplicates (distance zero) are removed, everything else is
+  kept.
+- **The two KNN backends implemented Sybil resistance differently.** NumPy
+  coalesced near-duplicate *neighbours per query* into mean-utility clusters;
+  Rust deduplicated *rows* once, before the recurrence. Same flag, two
+  estimators, up to ~55% per-row divergence on a fixture with exact duplicates.
+  NumPy now does the documented thing — first-seen winner-take-all over the
+  training set, the earliest attested row keeps the whole contribution and every
+  clone scores zero — so both backends agree row for row, `nu_full` is
+  `nu(D_unique)` (the game the values were computed on), and Efficiency is exact.
+  The two strict `xfail`s that pinned the old divergence are now passing parity
+  tests.
 
 ### Changed
 
