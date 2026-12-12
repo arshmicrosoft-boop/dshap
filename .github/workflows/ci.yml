@@ -25,7 +25,9 @@ jobs:
       - name: Run Unit, Fuzz & Numerical Invariant Suites
         run: cargo test --all --release
       - name: Cross-Language Merkle Leaf/Root Parity
-        run: cargo test -p dshap-core test_oz_merkle_leaf_encoding test_oz_merkle_root_encoding
+        # `cargo test` takes exactly one filter, so pass a shared prefix rather
+        # than two names (which libtest rejects outright).
+        run: cargo test -p dshap-core test_oz_merkle
 
   stylus-wasm:
     name: Stylus Native Tests & WASM Build
