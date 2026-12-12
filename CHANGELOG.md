@@ -79,6 +79,17 @@ shipped under a tag yet.
 - CI installs Solidity dependencies via `forge soldeer install`; the job claimed
   OpenZeppelin was vendored, but `contracts/lib/` is gitignored.
 
+### Known divergence
+
+- **The two KNN backends implement Sybil resistance differently.** NumPy
+  coalesces near-duplicate neighbours per query into mean-utility clusters and
+  pays the first-seen member; Rust deduplicates rows once before the recurrence.
+  Both zero out clones, neither agrees on the rest (up to ~55% per row on a
+  fixture with exact duplicates). `tests/test_knn_backend.py` asserts the shared
+  contract and pins the numeric divergence as a strict `xfail`, and
+  `docs/SECURITY.md` §14 now says so. Settlement must use one backend end to
+  end. Unifying them is a payout change and needs a deliberate decision.
+
 ### Changed
 
 - `setup.py` moved to `tools/bootstrap.py`. It was never a setuptools entry

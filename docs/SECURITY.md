@@ -228,9 +228,19 @@ occupy `c` neighbour slots and dilute honest contributors. The engine supports
 an opt-in discount (`sybil_epsilon` in `knn_shapley` / `knn_shapley_utility`,
 `sybil_epsilon` keyword in `dshap.knn.knn_shapley`): within a query's sorted
 neighbour list, consecutive neighbours within `epsilon` (euclidean) of the
-cluster's nearest member form a Sybil cluster, and each member's contribution
-is scaled by `1 / cluster_size`. Duplicating a row therefore yields no extra
-payout; the clone splits one slice.
+cluster's nearest member form a Sybil cluster, the recurrence runs over clusters
+using each cluster's mean utility, and the cluster's Shapley value is paid to the
+first-seen member while every clone receives zero. Duplicating a row therefore
+yields no extra payout at all, rather than splitting one slice.
+
+**Backend caveat.** The NumPy path implements the per-query cluster coalescing
+above (`_sybil_col_coalesce`). The Rust kernel instead deduplicates rows once,
+before the recurrence (`filter_first_seen_unique_fast`). Both defeat cloning, but
+they are not the same estimator: on a fixture with exact duplicates the per-row
+values differ by up to ~55% (`tests/test_knn_backend.py`). Settlement must
+therefore run end to end on a single backend; switching backends mid-protocol
+would change payouts. Unifying the two is tracked as a separate decision because
+it changes the numbers either way.
 
 This is a heuristic, not a proof of identity. It defeats exact duplicates and
 near-duplicates (paraphrase with small edit distance in embedding space) up to
