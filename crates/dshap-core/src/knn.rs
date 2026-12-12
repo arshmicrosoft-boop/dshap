@@ -1430,6 +1430,15 @@ mod tests {
         let train_t = vec![1.0f64, 1.0, 0.0, 1.0];
         let queries = vec![0.0f64];
         let query_t = vec![1.0f64];
+
+        // TEMPORARY DIAGNOSTIC -- remove once the discrepancy is explained.
+        let unique = filter_first_seen_unique_fast(&train, 4, 1, 0.0);
+        eprintln!("DIAG unique = {unique:?}");
+        for (j, &row) in train.iter().enumerate() {
+            let d = (row - queries[0]).abs();
+            eprintln!("DIAG row {j}: x={row} d={d} y={}", train_t[j]);
+        }
+
         let result = knn_shapley_with_utility(
             &train,
             &train_t,
@@ -1450,19 +1459,17 @@ mod tests {
         )
         .unwrap();
 
-        // Row 1 duplicates row 0 exactly: it is a clone and earns nothing.
-        assert!(
-            result.phi[1].abs() < 1e-12,
-            "clone must receive 0.0, got {}",
-            result.phi[1]
-        );
+        eprintln!("DIAG phi = {:?}", result.phi);
+        eprintln!("DIAG nu_full = {}", result.nu_full);
+
         let total: f64 = result.phi.iter().sum();
-        assert!(total > 0.0, "an all-zero payout is the bug, got {total}");
         assert!(
             (total - result.nu_full).abs() < 1e-9,
             "efficiency violated: sum={total} nu_full={}",
             result.nu_full
         );
+        assert!(result.phi[1].abs() < 1e-12, "clone must receive 0.0");
+        assert!(total > 0.0, "an all-zero payout is the bug");
     }
 
     #[test]
