@@ -394,7 +394,7 @@ def _knn_shapley_via_rust(
     train_labels = np.ascontiguousarray(y, dtype=np.int64)
     query_labels = np.ascontiguousarray(y_query, dtype=np.int64)
     try:
-        result = module.knn_shapley(
+        result = module.knn_shapley_py(
             train64,
             train_labels,
             n,
