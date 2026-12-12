@@ -141,7 +141,7 @@ contract AnonymousClaimEscrowTest is Test {
     /// against the running total rather than a single call.
     function test_deposit_allows_topping_up_to_the_pool() public {
         // Unfunded instance with room for exactly one more deposit.
-        AnonymousClaimEscrow partial = new AnonymousClaimEscrow(
+        AnonymousClaimEscrow partiallyFunded = new AnonymousClaimEscrow(
             address(verifier),
             address(token),
             DATASET_ROOT,
@@ -151,16 +151,16 @@ contract AnonymousClaimEscrowTest is Test {
 
         token.mint(address(0xBEEF), 2 * POOL);
         vm.startPrank(address(0xBEEF));
-        token.approve(address(partial), 2 * POOL);
-        partial.deposit(POOL / 2);
-        partial.deposit(POOL / 2);
+        token.approve(address(partiallyFunded), 2 * POOL);
+        partiallyFunded.deposit(POOL / 2);
+        partiallyFunded.deposit(POOL / 2);
         vm.expectRevert(
             abi.encodeWithSelector(AnonymousClaimEscrow.ExceedsTotalPool.selector, 1, 0)
         );
-        partial.deposit(1);
+        partiallyFunded.deposit(1);
         vm.stopPrank();
 
-        assertEq(partial.totalDeposited(), POOL);
-        assertEq(token.balanceOf(address(partial)), POOL);
+        assertEq(partiallyFunded.totalDeposited(), POOL);
+        assertEq(token.balanceOf(address(partiallyFunded)), POOL);
     }
 }
